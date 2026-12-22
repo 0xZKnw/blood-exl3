@@ -24,13 +24,61 @@ of 16. `rate2` is **twice** the bits per weight: 2, 4, …, 16 for `.Default`,
 - `kernels.qmv(enc, matrix, packed, x, y)?` computes `x W` directly from
   packed tiles with FP16 vectors and FP32 accumulation. No dense scratch.
   Floating point reduction order can differ from other implementations.
+- `kernels.qmm(enc, matrix, packed, x, y, batch)?` computes `Y = X W` for
+  row-major FP16 `X [batch, rows]` and `Y [batch, cols]`, decoding the same
+  packed tiles on the fly without dense materialization. `batch` is any
+  positive value (including odd sizes and non-multiples of the internal tile);
+  `batch * rows` and `batch * cols` must fit 32-bit indexing.
+- `kernels.scale(enc, data, scales, vectors, width)?` scales a row-major FP16
+  `data [vectors, width]` in place by FP32 `scales [width]`, computing in FP32
+  and rounding to FP16. `vectors` and `width` are arbitrary positive values
+  within 32-bit element indexing. It serves as pre-scale with `vectors = batch,
+  width = rows` on inputs and post-scale with `vectors = batch, width = cols`
+  on outputs.
+- `kernels.hadamard(enc, data, vectors, n)?` applies the normalized
+  Walsh-Hadamard transform in place to each contiguous FP16 row of a row-major
+  `[vectors, n]` buffer, accumulating in FP32 and writing FP16. `n` must be a
+  power of two from 1 to 8192, and `vectors * n` must fit 32-bit indexing. It
+  uses natural/Sylvester order with no bit reversal:
+  `out[j] = n^-1/2 * sum_k (-1)^popcount(j & k) in[k]`. The matrix is symmetric
+  and self-inverse. Use `vectors = batch, n = rows` for input-channel rotation
+  and `vectors = batch, n = cols` for output-channel rotation.
+- `kernels.project(enc, matrix, packed, suh, svh, x, y, tmp_in, tmp_out)?`
+  implements a single-vector EXL3 projection on one
+  encoder. Shapes are 128-aligned (`rows % 128 == 0`, `cols % 128 == 0`).
+  `x` and `y` are FP32 vectors (`rows` and `cols` elements); `suh` and `svh`
+  are raw FP16 scale/sign vectors. `packed` contains little-endian I16 trellis
+  words shaped `[rows/16, cols/16, 16*K]`, with `K = rate2 / 2` bits per weight.
+  Each tile occupies `32*K` bytes. `tmp_in` and `tmp_out` are FP16 scratch vectors (`rows` and
+  `cols` elements). The operation is: FP32 `x` -> FP16, multiply by FP16
+  `suh`, apply normalized Hadamard blocks of **128** elements (F32 butterflies,
+  FP16 rounding after the radix-16 part, after radix-8, and after multiplying
+  by `1/sqrt(128)`) to produce `tmp_in`; compute `qmv(tmp_in, packed)` into
+  FP16 `tmp_out`; apply the same block-128 Hadamard to `tmp_out`, multiply by
+  FP16 `svh`, and widen the FP16 product to FP32 `y`. Block size is 128 for
+  every dimension (for example 7680 is 60 blocks), not a full-row transform.
+
+A typical EXL3-style projection composition on one compute encoder is:
+pre-scale `X [batch, rows]` (`scale(..., batch, rows)`), rotate input channels
+(`hadamard(..., batch, rows)` when `rows` is a supported power of two), run
+`qmm` (or `qmv` for one vector), rotate output channels (`hadamard(..., batch,
+cols)` when `cols` is a supported power of two), then post-scale `Y [batch,
+cols]` (`scale(..., batch, cols)`). `scale` and `hadamard` are in-place and
+all buffers must be distinct and non-overlapping. This order is a convention
+of these primitives, not a claim of checkpoint parity: folding rotations into
+packed weights, alternate Hadamard variants/permutations, scale dtypes and
+placement, and exact rounding/reduction order in a particular loader must be
+validated by the caller.
 
 Use distinct, non-overlapping buffers. The caller ends the encoder, submits,
 waits before CPU reads and closes all resources including `kernels`.
-This is the inner transform only: rotations, scaling, checkpoint loading
-and model execution belong to the caller.
+These are reusable matrix/transform primitives, not a model runtime:
+checkpoint loading and model execution belong to the caller, and the caller is
+responsible for matching its quantization convention to the order above.
 
-Tests compare all 27 supported combinations to a CPU reference. The benchmark
-compares against a scalar Metal K4 Mul1 control on synthetic data, with three
-warmups and 15 interleaved samples per variant. It measures one operation;
-it does not measure model throughput. See [format attribution](exl3/NOTICE.md).
+Tests compare all 27 supported combinations to a CPU reference, including
+batched `qmm` with an odd batch size, plus deterministic scale and Hadamard
+cases against independent CPU references. The benchmark compares against a
+scalar Metal K4 Mul1 control on synthetic data, with three warmups and 15
+interleaved samples per variant. It measures one operation; it does not measure
+model throughput. See [format attribution](exl3/NOTICE.md).

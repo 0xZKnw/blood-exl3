@@ -47,6 +47,11 @@ pub struct Kernels {
     pack_pipe: metal.Pipeline,
     decode_pipe: metal.Pipeline,
     qmv_pipe: metal.Pipeline,
+    scale_pipe: metal.Pipeline,
+    hadamard_pipe: metal.Pipeline,
+    qmm_pipe: metal.Pipeline,
+    project_in_pipe: metal.Pipeline,
+    project_out_pipe: metal.Pipeline,
 }
 
 priv fn pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
@@ -71,10 +76,25 @@ pub fn Kernels.new(dev: metal.Device) -> Kernels needs { metal.MetalSys } fails 
     let decode_pipe = pipeline(dev, lib, "decode_tiles")?
     errdefer decode_pipe.close()
     let qmv_pipe = pipeline(dev, lib, "qmv")?
-    Kernels { pack_pipe, decode_pipe, qmv_pipe }
+    errdefer qmv_pipe.close()
+    let scale_pipe = pipeline(dev, lib, "scale_columns")?
+    errdefer scale_pipe.close()
+    let hadamard_pipe = pipeline(dev, lib, "hadamard_rows")?
+    errdefer hadamard_pipe.close()
+    let qmm_pipe = pipeline(dev, lib, "qmm")?
+    errdefer qmm_pipe.close()
+    let project_in_pipe = pipeline(dev, lib, "project_in")?
+    errdefer project_in_pipe.close()
+    let project_out_pipe = pipeline(dev, lib, "project_out")?
+    Kernels { pack_pipe, decode_pipe, qmv_pipe, scale_pipe, hadamard_pipe, qmm_pipe, project_in_pipe, project_out_pipe }
 }
 
 pub fn Kernels.close(move k: Kernels) needs { metal.MetalSys } {
+    k.project_out_pipe.close()
+    k.project_in_pipe.close()
+    k.qmm_pipe.close()
+    k.hadamard_pipe.close()
+    k.scale_pipe.close()
     k.qmv_pipe.close()
     k.decode_pipe.close()
     k.pack_pipe.close()
@@ -120,4 +140,121 @@ pub fn Kernels.qmv(k: Kernels, enc: metal.Encoder, m: Matrix, packed: metal.Buff
     enc.set_buffer(2, y, 0)?
     enc.set_u32s(3, m.params())?
     enc.dispatch(m.cols / 8, 1, 1, 128, 1, 1)?
+}
+
+/// In-place channel scaling of `vectors` contiguous FP16 rows, each `width`
+/// elements long and stored row-major. `scales` contains `width` FP32 factors:
+/// data[v * width + c] = fp16(fp32(data[v * width + c]) * scales[c]).
+/// Use width = rows for pre-scaling an input X [batch, rows], and width = cols
+/// for post-scaling an output Y [batch, cols]. Width and vectors are arbitrary
+/// positive values within 32-bit element indexing; buffers must not overlap.
+pub fn Kernels.scale(k: Kernels, enc: metal.Encoder, data: metal.Buffer, scales: metal.Buffer, vectors: u64, width: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if vectors == 0 || width == 0 || vectors > 4294967295u64 / width {
+        fail metal.Error { message: "EXL3 scale expects positive dimensions within 32-bit element indexing" }
+    }
+    let total = vectors * width
+    if data.length() < total * 2 || scales.length() < width * 4 {
+        fail metal.Error { message: "EXL3 scale buffer too small" }
+    }
+    let shape: [u32; 2] = [width.to_u32(), total.to_u32()]
+    enc.set_pipeline(k.scale_pipe)?
+    enc.set_buffer(0, data, 0)?
+    enc.set_buffer(1, scales, 0)?
+    enc.set_u32s(2, shape)?
+    enc.dispatch((total + 127) / 128, 1, 1, 128, 1, 1)?
+}
+
+/// In-place normalized Walsh-Hadamard transform of each contiguous FP16 row in
+/// a row-major [vectors, n] buffer. n must be a power of two from 1 to 8192,
+/// and vectors * n must fit 32-bit indexing. Computes in FP32 and writes FP16:
+/// out[j] = n^-1/2 * sum_k (-1)^popcount(j & k) * in[k] (natural/Sylvester
+/// order, no bit reversal; H is symmetric and H^2 is the identity). To rotate
+/// input channels of X [batch, rows], call with vectors = batch, n = rows. To
+/// rotate output channels of Y [batch, cols], call with vectors = batch,
+/// n = cols. The transform is in place; data must not overlap other buffers.
+pub fn Kernels.hadamard(k: Kernels, enc: metal.Encoder, data: metal.Buffer, vectors: u64, n: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if vectors == 0 || n == 0 || n > 8192 || (n & (n - 1)) != 0 || vectors > 4294967295u64 / n {
+        fail metal.Error { message: "EXL3 Hadamard expects a positive power-of-two row length up to 8192 and 32-bit indexing" }
+    }
+    if data.length() < vectors * n * 2 {
+        fail metal.Error { message: "EXL3 Hadamard buffer too small" }
+    }
+    let tg = if n < 128 { n } else { 128u64 }
+    let shape: [u32; 2] = [n.to_u32(), tg.to_u32()]
+    let shared = ((n * 4 + 15) / 16) * 16
+    enc.set_pipeline(k.hadamard_pipe)?
+    enc.set_buffer(0, data, 0)?
+    enc.set_u32s(1, shape)?
+    enc.set_threadgroup_memory_length(0, shared)?
+    enc.dispatch(vectors, 1, 1, tg, 1, 1)?
+}
+
+priv fn qmm_params(m: Matrix, batch: u32) -> [u32; 5] {
+    [m.rows.to_u32(), m.cols.to_u32(), m.rate2.to_u32(), m.book, batch]
+}
+
+/// Batched y = X W on packed weights without materializing a dense W.
+/// X is row-major FP16 [batch, rows], Y is row-major FP16 [batch, cols], and
+/// row b of Y is row b of X times the same matrix used by qmv, with FP32
+/// accumulation. batch is 1..=4294967295; batch * rows and batch * cols must
+/// fit 32-bit indexing. Any positive batch is supported, including non-tile
+/// multiples; packed, X, Y and any other operand buffers must not overlap.
+pub fn Kernels.qmm(k: Kernels, enc: metal.Encoder, m: Matrix, packed: metal.Buffer, x: metal.Buffer, y: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 0 || batch > 4294967295u64 {
+        fail metal.Error { message: "EXL3 qmm batch must be positive and fit 32-bit indexing" }
+    }
+    if batch > 4294967295u64 / m.rows || batch > 4294967295u64 / m.cols {
+        fail metal.Error { message: "EXL3 qmm exceeds 32-bit indexing" }
+    }
+    let cgroups = m.cols / 8
+    let bgroups = (batch + 3) / 4
+    if bgroups > 4294967295u64 / cgroups {
+        fail metal.Error { message: "EXL3 qmm dispatch exceeds 32-bit indexing" }
+    }
+    if packed.length() < m.packed_bytes() || x.length() < batch * m.rows * 2 || y.length() < batch * m.cols * 2 {
+        fail metal.Error { message: "EXL3 qmm buffer too small" }
+    }
+    enc.set_pipeline(k.qmm_pipe)?
+    enc.set_buffer(0, packed, 0)?
+    enc.set_buffer(1, x, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, qmm_params(m, batch.to_u32()))?
+    enc.dispatch(bgroups * cgroups, 1, 1, 128, 1, 1)?
+}
+
+/// Single-vector real Trellis EXL3 projection for 128-aligned rows/cols:
+/// FP32 input x [rows] and output y [cols], raw FP16 scale vectors suh [rows]
+/// and svh [cols], raw I16 packed tile bytes in packed, and FP16 scratch
+/// tmp_in [rows] / tmp_out [cols]. Computes per contiguous 128 block:
+/// tmp_in = normalized Hadamard128(fp16(x) * fp16(suh)),
+/// tmp_out = fp16(qmv(tmp_in, packed)),
+/// y = fp32(fp16(normalized Hadamard128(tmp_out) * fp16(svh))).
+/// Uses 1/sqrt(128) normalization and natural butterfly order. Buffers must
+/// be distinct and non-overlapping; x/tmp_in have rows elements, y/tmp_out
+/// have cols elements.
+pub fn Kernels.project(k: Kernels, enc: metal.Encoder, m: Matrix, packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer, x: metal.Buffer, y: metal.Buffer, tmp_in: metal.Buffer, tmp_out: metal.Buffer)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows % 128 != 0 || m.cols % 128 != 0 {
+        fail metal.Error { message: "EXL3 project requires 128-aligned rows and cols" }
+    }
+    if packed.length() < m.packed_bytes()
+        || suh.length() < m.rows * 2 || svh.length() < m.cols * 2
+        || x.length() < m.rows * 4 || y.length() < m.cols * 4
+        || tmp_in.length() < m.rows * 2 || tmp_out.length() < m.cols * 2 {
+        fail metal.Error { message: "EXL3 project buffer too small" }
+    }
+    enc.set_pipeline(k.project_in_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, suh, 0)?
+    enc.set_buffer(2, tmp_in, 0)?
+    enc.dispatch(m.rows / 128, 1, 1, 128, 1, 1)?
+    k.qmv(enc, m, packed, tmp_in, tmp_out)?
+    enc.set_pipeline(k.project_out_pipe)?
+    enc.set_buffer(0, tmp_out, 0)?
+    enc.set_buffer(1, svh, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.dispatch(m.cols / 128, 1, 1, 128, 1, 1)?
 }

@@ -5,6 +5,9 @@ const EXL3_MSL: str = """
 #include <metal_stdlib>
 using namespace metal;
 struct Shape { uint rows, cols, rate2, book; };
+struct ScaleShape { uint width, total; };
+struct HadShape { uint n, tg; };
+struct QmmShape { uint rows, cols, rate2, book, batch; };
 
 // Adjacent symbols occupy rate2 bits together, even for fractional rates.
 // One writer per little-endian uint. The earliest stream bit is bit 31.
@@ -91,5 +94,181 @@ kernel void qmv(device const uint* packed [[buffer(0)]], device const half2* x [
         y[j] = half(acc.x);
         y[j + 8] = half(acc.y);
     }
+}
+
+// In-place per-column scaling of a row-major [vectors, width] half buffer.
+kernel void scale_columns(device half* data [[buffer(0)]],
+                          device const float* scales [[buffer(1)]],
+                          constant ScaleShape& m [[buffer(2)]],
+                          uint gid [[thread_position_in_grid]]) {
+    if (gid >= m.total) return;
+    uint col = gid % m.width;
+    data[gid] = half(float(data[gid]) * scales[col]);
+}
+
+// In-place normalized Walsh-Hadamard transform (Sylvester order) on each
+// contiguous row of n half elements. One threadgroup per row.
+kernel void hadamard_rows(device half* data [[buffer(0)]],
+                          constant HadShape& m [[buffer(1)]],
+                          threadgroup float* sh [[threadgroup(0)]],
+                          uint row [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    uint n = m.n;
+    uint tg = m.tg;
+    device half* x = data + row * n;
+    for (uint i = tid; i < n; i += tg) sh[i] = float(x[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint len = 1; len < n; len <<= 1) {
+        for (uint k = tid; k < (n >> 1); k += tg) {
+            uint block = k / len;
+            uint offset = k - block * len;
+            uint i = block * (len << 1) + offset;
+            float a = sh[i];
+            float b = sh[i + len];
+            sh[i] = a + b;
+            sh[i + len] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float norm = 1.0f / sqrt(float(n));
+    for (uint i = tid; i < n; i += tg) x[i] = half(sh[i] * norm);
+}
+
+// Batched y[b] = x[b] W for row-major batches, decoding packed weights on the
+// fly. Each threadgroup covers 8 output columns and 4 batch rows.
+kernel void qmm(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                uint gid [[threadgroup_position_in_grid]],
+                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint cgroups = m.cols / 8;
+    uint bgroup = gid / cgroups;
+    uint cgroup = gid - bgroup * cgroups;
+    uint pair = cgroup * 4 + simd;
+    uint c = pair & 7;
+    uint r = lane & 3;
+    uint end = ((c * 4 + r) * 4 + 2) * m.rate2;
+    uint b0 = bgroup * 4;
+    bool a0 = b0 < m.batch;
+    bool a1 = b0 + 1 < m.batch;
+    bool a2 = b0 + 2 < m.batch;
+    bool a3 = b0 + 3 < m.batch;
+    uint row_pairs = m.rows / 2;
+    float2 acc0 = float2(0.0);
+    float2 acc1 = float2(0.0);
+    float2 acc2 = float2(0.0);
+    float2 acc3 = float2(0.0);
+    for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+        uint tile = t * (m.cols / 16) + pair / 8;
+        device const uint* w = packed + tile * (4 * m.rate2);
+        float4 w0 = weights(w, end, m.rate2, m.book);
+        float4 w1 = weights(w, end + 2 * m.rate2, m.rate2, m.book);
+        uint idx = t * 8 + r;
+        if (a0) {
+            uint ix = b0 * row_pairs + idx;
+            float4 a = float4(half4(x[ix], x[ix + 4]));
+            acc0.x += dot(a, w0);
+            acc0.y += dot(a, w1);
+        }
+        if (a1) {
+            uint ix = (b0 + 1) * row_pairs + idx;
+            float4 a = float4(half4(x[ix], x[ix + 4]));
+            acc1.x += dot(a, w0);
+            acc1.y += dot(a, w1);
+        }
+        if (a2) {
+            uint ix = (b0 + 2) * row_pairs + idx;
+            float4 a = float4(half4(x[ix], x[ix + 4]));
+            acc2.x += dot(a, w0);
+            acc2.y += dot(a, w1);
+        }
+        if (a3) {
+            uint ix = (b0 + 3) * row_pairs + idx;
+            float4 a = float4(half4(x[ix], x[ix + 4]));
+            acc3.x += dot(a, w0);
+            acc3.y += dot(a, w1);
+        }
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    acc2 = simd_sum(acc2);
+    acc3 = simd_sum(acc3);
+    if (lane == 0) {
+        uint j = (pair / 8) * 16 + c;
+        if (a0) {
+            y[b0 * m.cols + j] = half(acc0.x);
+            y[b0 * m.cols + j + 8] = half(acc0.y);
+        }
+        if (a1) {
+            uint base = (b0 + 1) * m.cols + j;
+            y[base] = half(acc1.x);
+            y[base + 8] = half(acc1.y);
+        }
+        if (a2) {
+            uint base = (b0 + 2) * m.cols + j;
+            y[base] = half(acc2.x);
+            y[base + 8] = half(acc2.y);
+        }
+        if (a3) {
+            uint base = (b0 + 3) * m.cols + j;
+            y[base] = half(acc3.x);
+            y[base + 8] = half(acc3.y);
+        }
+    }
+}
+
+// One block of 128: low four butterfly stages, F16 boundary, high three
+// stages, then the caller applies the F16 output boundary and normalization.
+inline void fwht128_rounded(threadgroup float* work, uint tid) {
+    for (uint stride = 1u; stride <= 64u; stride <<= 1) {
+        if (tid < 64u) {
+            uint block = tid / stride;
+            uint offset = tid - block * stride;
+            uint i = (block << 1) * stride + offset;
+            float a = work[i];
+            float b = work[i + stride];
+            work[i] = a + b;
+            work[i + stride] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (stride == 8u) {
+            work[tid] = float(half(work[tid]));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Trellis input prologue: FP32 -> FP16, multiply raw F16 suh in FP16, then
+// block-128 Hadamard with FP32 butterflies, F16 boundaries and 1/sqrt(128).
+kernel void project_in(device const float* x [[buffer(0)]],
+                       device const half* suh [[buffer(1)]],
+                       device half* tmp [[buffer(2)]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint block [[threadgroup_position_in_grid]]) {
+    threadgroup float work[128];
+    uint col = block * 128u + tid;
+    half scaled = half(x[col]) * suh[col];
+    work[tid] = float(scaled);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    fwht128_rounded(work, tid);
+    half rounded = half(work[tid]);
+    tmp[col] = half(float(rounded) * 0.08838834764831845f);
+}
+
+// Trellis output epilogue: block-128 Hadamard on the FP16 QMV result,
+// normalization, FP16 svh product, then widen the rounded product to FP32.
+kernel void project_out(device const half* tmp [[buffer(0)]],
+                        device const half* svh [[buffer(1)]],
+                        device float* y [[buffer(2)]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint block [[threadgroup_position_in_grid]]) {
+    threadgroup float work[128];
+    uint col = block * 128u + tid;
+    work[tid] = float(tmp[col]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    fwht128_rounded(work, tid);
+    half rounded = half(work[tid]);
+    half rotated = half(float(rounded) * 0.08838834764831845f);
+    half scaled = rotated * svh[col];
+    y[col] = float(scaled);
 }
 """

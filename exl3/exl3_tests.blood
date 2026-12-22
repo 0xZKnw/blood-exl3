@@ -41,6 +41,22 @@ priv fn input_sign(i: u64) -> i64 {
     if (i * 13 + i * i) % 17 < 8 { 1i64 } else { -1i64 }
 }
 
+priv fn half_f32(bits: u16) -> f32 {
+    scaled(bits.to_u64()).to_f32() / 16777216.0f32
+}
+
+priv fn half_bits_of_f64(value: f64) -> u16 {
+    let units = value * 16777216.0f64
+    let rounded_units = if units >= 0.0f64 { (units + 0.5f64).to_i64() } else { (units - 0.5f64).to_i64() }
+    rounded(rounded_units)
+}
+
+priv fn half_round_f32(value: f32) -> f32 {
+    half_f32(half_bits_of_f64(value.to_f64()))
+}
+
+const QMM_BATCH: u64 = 7
+
 priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, book: Codebook)
     needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
     // Nine input tiles exercise a partial final SIMD iteration, three output tiles
@@ -59,6 +75,10 @@ priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, b
     defer x.close()
     let y = dev.new_buffer(48 * 2)?
     defer y.close()
+    let xb = dev.new_buffer(QMM_BATCH * 144 * 2)?
+    defer xb.close()
+    let yb = dev.new_buffer(QMM_BATCH * 48 * 2)?
+    defer yb.close()
     let data: [u16; 6912] = [0; 6912]
     for i in 0..n {
         data[i] = ((i * 4567 + i * i * 31 + i / 7 + 203) % 65536).to_u16()
@@ -67,8 +87,17 @@ priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, b
     for i in 0..144u64 {
         input[i] = if input_sign(i) > 0 { 0x3c00u16 } else { 0xbc00u16 }
     }
+    let batch_data: [u16; 1008] = [0; 1008]
+    for b in 0..QMM_BATCH {
+        for r in 0..144u64 {
+            let pick = (b * 5 + r * 3 + 1) % 11
+            let units = (pick.to_i64() - 5) * 4194304i64
+            batch_data[b * 144 + r] = rounded(units)
+        }
+    }
     src.write_u16(0, data)?
     x.write_u16(0, input)?
+    xb.write_u16(0, batch_data)?
     let cb = q.new_command_buffer()?
     defer cb.close()
     let enc = cb.compute_encoder()?
@@ -76,21 +105,29 @@ priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, b
     k.pack(enc, m, src, packed)?
     k.decode(enc, m, packed, states, values)?
     k.qmv(enc, m, packed, x, y)?
+    k.qmm(enc, m, packed, xb, yb, QMM_BATCH)?
     enc.end()?
     cb.commit()?
     cb.wait()?
     let got_states: [u16; 6912] = [0; 6912]
     let got_values: [u16; 6912] = [0; 6912]
     let got_y: [u16; 48] = [0; 48]
+    let got_yb: [u16; 336] = [0; 336]
     states.read_u16(0, mut got_states)?
     values.read_u16(0, mut got_values)?
     y.read_u16(0, mut got_y)?
+    yb.read_u16(0, mut got_yb)?
+    let batch_units: [i64; 1008] = [0; 1008]
+    for i in 0..1008u64 {
+        batch_units[i] = scaled(batch_data[i].to_u64())
+    }
     let words: Vec<u16> = []
     for i in 0..(m.packed_bytes() / 2) {
         words.push(0)
     }
     packed.read_u16(0, mut words)?
     let sums: [i64; 48] = [0; 48]
+    let sums_b: [i64; 336] = [0; 336]
     for tile in 0..27u64 {
         let history = 0u64
         let base = tile * 256
@@ -116,7 +153,11 @@ priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, b
             assert got_values[base + i] == expected
             let row = tile / 3 * 16 + (i / 8 % 4) * 2 + i % 2 + (i / 2 % 2) * 8
             let col = tile % 3 * 16 + i / 32 + (i / 4 % 2) * 8
-            sums[col] = sums[col] + input_sign(row) * scaled(expected.to_u64())
+            let wu = scaled(expected.to_u64())
+            sums[col] = sums[col] + input_sign(row) * wu
+            for b in 0..QMM_BATCH {
+                sums_b[b * 48 + col] = sums_b[b * 48 + col] + batch_units[b * 144 + row] * wu
+            }
         }
     }
     for col in 0..48u64 {
@@ -124,9 +165,17 @@ priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, b
         let got = scaled(got_y[col].to_u64()).to_f32() / 16777216.0f32
         assert (got - want).abs() <= 0.00001f32 + want.abs() * 0.0005f32
     }
+    for b in 0..QMM_BATCH {
+        for col in 0..48u64 {
+            let index = b * 48 + col
+            let want = sums_b[index].to_f32() / 16777216.0f32 / 16777216.0f32
+            let got = scaled(got_yb[index].to_u64()).to_f32() / 16777216.0f32
+            assert (got - want).abs() <= 0.00002f32 + want.abs() * 0.0006f32
+        }
+    }
 }
 
-test "packed words, circular states, codebooks and fused QMV match CPU for all EXL3 rates" {
+test "packed words, circular states, codebooks, fused QMV and batched QMM match CPU for all EXL3 rates" {
     provide { metal.MetalSys } {
         let dev = metal.Device.system_default()?
         defer dev.close()
@@ -143,6 +192,163 @@ test "packed words, circular states, codebooks and fused QMV match CPU for all E
                 check_matrix(dev, q, k, rate, .Mul1)?
             }
         }
+        ()
+    }
+}
+
+test "pre/post scale and normalized Walsh-Hadamard match CPU reference" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+
+        let raw: [u16; 15] = [0; 15]
+        for i in 0..15u64 {
+            let units = ((i.to_i64() * 7 + 3) % 23 - 11) * 2097152i64
+            raw[i] = rounded(units)
+        }
+        let factors: [f32; 5] = [0.5, -1.5, 0.25, 2.0, -0.75]
+        let data = dev.new_buffer(15 * 2)?
+        defer data.close()
+        let scales = dev.new_buffer(5 * 4)?
+        defer scales.close()
+        data.write_u16(0, raw)?
+        scales.write_f32(0, factors)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        k.scale(enc, data, scales, 3, 5)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let scaled_data: [u16; 15] = [0; 15]
+        data.read_u16(0, mut scaled_data)?
+        for i in 0..15u64 {
+            let want = half_f32(raw[i]) * factors[i % 5]
+            let got = half_f32(scaled_data[i])
+            assert (got - want).abs() <= 0.001f32 + want.abs() * 0.0015f32
+        }
+
+        let n = 16u64
+        let vectors = 3u64
+        let raw_h: [u16; 48] = [0; 48]
+        for i in 0..48u64 {
+            let t = i.to_i64()
+            let units = ((t * t + t * 5 + 1) % 29 - 14) * 1048576i64
+            raw_h[i] = rounded(units)
+        }
+        let hdata = dev.new_buffer(48 * 2)?
+        defer hdata.close()
+        hdata.write_u16(0, raw_h)?
+        let cb2 = q.new_command_buffer()?
+        defer cb2.close()
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        k.hadamard(enc2, hdata, vectors, n)?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        let transformed: [u16; 48] = [0; 48]
+        hdata.read_u16(0, mut transformed)?
+        let inv = 1.0f64 / std.f64.sqrt(n.to_f64())
+        for v in 0..vectors {
+            for j in 0..n {
+                let sum = 0.0f64
+                for kk in 0..n {
+                    let sign = if std.u64.popcount(j & kk) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                    let value = scaled(raw_h[v * n + kk].to_u64()).to_f64() / 16777216.0f64
+                    sum = sum + sign * value
+                }
+                let want = (sum * inv).to_f32()
+                let got = half_f32(transformed[v * n + j])
+                assert (got - want).abs() <= 0.003f32 + want.abs() * 0.0015f32
+            }
+        }
+
+        let cb3 = q.new_command_buffer()?
+        defer cb3.close()
+        let enc3 = cb3.compute_encoder()?
+        defer enc3.close()
+        k.hadamard(enc3, hdata, vectors, n)?
+        enc3.end()?
+        cb3.commit()?
+        cb3.wait()?
+        let squared: [u16; 48] = [0; 48]
+        hdata.read_u16(0, mut squared)?
+        for i in 0..48u64 {
+            let want = half_f32(raw_h[i])
+            let got = half_f32(squared[i])
+            assert (got - want).abs() <= 0.003f32 + want.abs() * 0.003f32
+        }
+        ()
+    }
+}
+
+test "transform shapes and buffers are validated" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(16, 16, 8, .Default)?
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let small = dev.new_buffer(16)?
+        defer small.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let zero_scale = try {
+            k.scale(enc, small, small, 0, 4)?
+            false
+        } catch { metal.Error { message } => message.contains("positive") }
+        assert zero_scale
+        let small_scale = try {
+            k.scale(enc, small, small, 3, 4)?
+            false
+        } catch { metal.Error { message } => message.contains("scale buffer too small") }
+        assert small_scale
+        let bad_hadamard = try {
+            k.hadamard(enc, small, 1, 12)?
+            false
+        } catch { metal.Error { message } => message.contains("Hadamard expects") }
+        assert bad_hadamard
+        let small_hadamard = try {
+            k.hadamard(enc, small, 1, 16)?
+            false
+        } catch { metal.Error { message } => message.contains("Hadamard buffer too small") }
+        assert small_hadamard
+        let zero_batch = try {
+            k.qmm(enc, m, packed, small, small, 0)?
+            false
+        } catch { metal.Error { message } => message.contains("qmm batch") }
+        assert zero_batch
+        let small_batch = try {
+            k.qmm(enc, m, packed, small, small, 2)?
+            false
+        } catch { metal.Error { message } => message.contains("qmm buffer too small") }
+        assert small_batch
+        let unaligned_project = try {
+            k.project(enc, m, small, small, small, small, small, small, small)?
+            false
+        } catch { metal.Error { message } => message.contains("128-aligned") }
+        assert unaligned_project
+        let m128 = Matrix.new(128, 128, 10, .Mcg)?
+        let small_project = try {
+            k.project(enc, m128, small, small, small, small, small, small, small)?
+            false
+        } catch { metal.Error { message } => message.contains("project buffer too small") }
+        assert small_project
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
         ()
     }
 }
@@ -193,6 +399,390 @@ test "EXL3 buffers are checked before encoding" {
         enc.end()?
         cb.commit()?
         cb.wait()?
+        ()
+    }
+}
+
+test "Hadamard impulse cases cover n=1, 256 and 8192" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let data = dev.new_buffer(8192 * 2)?
+        defer data.close()
+        let raw: [u16; 8192] = [0; 8192]
+        let got: [u16; 8192] = [0; 8192]
+        let sizes: [u64; 3] = [1, 256, 8192]
+        let impulses: [u64; 3] = [0, 37, 165]
+        for c in 0..3u64 {
+            for i in 0..8192u64 {
+                raw[i] = 0
+            }
+            let n = sizes[c]
+            let a = impulses[c]
+            raw[a] = 0x4400
+            data.write_u16(0, raw)?
+            let cb = q.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            k.hadamard(enc, data, 1, n)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            enc.close()
+            cb.close()
+            data.read_u16(0, mut got)?
+            let magnitude = 4.0f64 / std.f64.sqrt(n.to_f64())
+            for j in 0..n {
+                let sign = if std.u64.popcount(j & a) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                let want = (sign * magnitude).to_f32()
+                let have = half_f32(got[j])
+                assert (have - want).abs() <= 0.0001f32 + want.abs() * 0.002f32
+            }
+        }
+        ()
+    }
+}
+
+const PROJ_ROWS: u64 = 32
+const PROJ_COLS: u64 = 32
+const PROJ_BATCH: u64 = 3
+
+test "complete scale-Hadamard-qmm-Hadamard-scale projection matches CPU oracle" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(PROJ_ROWS, PROJ_COLS, 8, .Mul1)?
+        let src = dev.new_buffer(PROJ_ROWS * PROJ_COLS * 2)?
+        defer src.close()
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let xbuf = dev.new_buffer(PROJ_BATCH * PROJ_ROWS * 2)?
+        defer xbuf.close()
+        let ybuf = dev.new_buffer(PROJ_BATCH * PROJ_COLS * 2)?
+        defer ybuf.close()
+        let pre_buf = dev.new_buffer(PROJ_ROWS * 4)?
+        defer pre_buf.close()
+        let post_buf = dev.new_buffer(PROJ_COLS * 4)?
+        defer post_buf.close()
+
+        let symbols: [u16; 1024] = [0; 1024]
+        for i in 0..1024u64 {
+            symbols[i] = ((i * 4567 + i * i * 31 + i / 7 + 203) % 65536).to_u16()
+        }
+        let xin: [u16; 96] = [0; 96]
+        for b in 0..PROJ_BATCH {
+            for r in 0..PROJ_ROWS {
+                let pick = (b * 7 + r * 5 + 3) % 19
+                xin[b * PROJ_ROWS + r] = rounded((pick.to_i64() - 9) * 2097152i64)
+            }
+        }
+        let pre: [f32; 32] = [0.0; 32]
+        for r in 0..PROJ_ROWS {
+            let kind = r % 5
+            pre[r] = if kind == 0 { -0.5f32 } else if kind == 1 { 0.25f32 } else if kind == 2 { 0.75f32 } else if kind == 3 { -0.25f32 } else { 0.5f32 }
+        }
+        let post: [f32; 32] = [0.0; 32]
+        for c in 0..PROJ_COLS {
+            let kind = (c * 3 + 1) % 7
+            post[c] = if kind == 0 { 0.5f32 } else if kind == 1 { -0.25f32 } else if kind == 2 { 0.75f32 } else if kind == 3 { 0.125f32 } else if kind == 4 { -0.375f32 } else if kind == 5 { 1.0f32 } else { -0.5f32 }
+        }
+        src.write_u16(0, symbols)?
+        xbuf.write_u16(0, xin)?
+        pre_buf.write_f32(0, pre)?
+        post_buf.write_f32(0, post)?
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        k.pack(enc, m, src, packed)?
+        k.scale(enc, xbuf, pre_buf, PROJ_BATCH, PROJ_ROWS)?
+        k.hadamard(enc, xbuf, PROJ_BATCH, PROJ_ROWS)?
+        k.qmm(enc, m, packed, xbuf, ybuf, PROJ_BATCH)?
+        k.hadamard(enc, ybuf, PROJ_BATCH, PROJ_COLS)?
+        k.scale(enc, ybuf, post_buf, PROJ_BATCH, PROJ_COLS)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got_y: [u16; 96] = [0; 96]
+        ybuf.read_u16(0, mut got_y)?
+
+        // Independent CPU decode from the source symbols, then explicit transforms.
+        let w: [f64; 1024] = [0.0; 1024]
+        let col_tiles = PROJ_COLS / 16
+        let tiles = (PROJ_ROWS / 16) * col_tiles
+        for tile in 0..tiles {
+            let history = 0u64
+            let base = tile * 256
+            for i in 240u64..256u64 {
+                history = ((history << 4) | (symbols[base + i].to_u64() % 16)) & 65535
+            }
+            for i in 0..256u64 {
+                for bit in 0..4u64 {
+                    let next = (symbols[base + i].to_u64() >> (3 - bit)) & 1
+                    history = ((history << 1) | next) & 65535
+                }
+                let codeword = cpu_word(history, .Mul1)
+                let row = tile / col_tiles * 16 + (i / 8 % 4) * 2 + i % 2 + (i / 2 % 2) * 8
+                let col = tile % col_tiles * 16 + i / 32 + (i / 4 % 2) * 8
+                w[row * PROJ_COLS + col] = half_f32(codeword).to_f64()
+            }
+        }
+        let x_pre: [f64; 96] = [0.0; 96]
+        for b in 0..PROJ_BATCH {
+            for r in 0..PROJ_ROWS {
+                let value = scaled(xin[b * PROJ_ROWS + r].to_u64()).to_f64() / 16777216.0f64
+                x_pre[b * PROJ_ROWS + r] = value * pre[r].to_f64()
+            }
+        }
+        let x_h: [f64; 96] = [0.0; 96]
+        let inv_rows = 1.0f64 / std.f64.sqrt(PROJ_ROWS.to_f64())
+        for b in 0..PROJ_BATCH {
+            for j in 0..PROJ_ROWS {
+                let sum = 0.0f64
+                for kk in 0..PROJ_ROWS {
+                    let sign = if std.u64.popcount(j & kk) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                    sum = sum + sign * x_pre[b * PROJ_ROWS + kk]
+                }
+                x_h[b * PROJ_ROWS + j] = sum * inv_rows
+            }
+        }
+        let y0: [f64; 96] = [0.0; 96]
+        for b in 0..PROJ_BATCH {
+            for c in 0..PROJ_COLS {
+                let sum = 0.0f64
+                for r in 0..PROJ_ROWS {
+                    sum = sum + x_h[b * PROJ_ROWS + r] * w[r * PROJ_COLS + c]
+                }
+                y0[b * PROJ_COLS + c] = sum
+            }
+        }
+        let y1: [f64; 96] = [0.0; 96]
+        let inv_cols = 1.0f64 / std.f64.sqrt(PROJ_COLS.to_f64())
+        for b in 0..PROJ_BATCH {
+            for j in 0..PROJ_COLS {
+                let sum = 0.0f64
+                for kk in 0..PROJ_COLS {
+                    let sign = if std.u64.popcount(j & kk) % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                    sum = sum + sign * y0[b * PROJ_COLS + kk]
+                }
+                y1[b * PROJ_COLS + j] = sum * inv_cols
+            }
+        }
+        for b in 0..PROJ_BATCH {
+            for c in 0..PROJ_COLS {
+                let want = (y1[b * PROJ_COLS + c] * post[c].to_f64()).to_f32()
+                let have = half_f32(got_y[b * PROJ_COLS + c])
+                assert (have - want).abs() <= 0.004f32 + want.abs() * 0.015f32
+            }
+        }
+        ()
+    }
+}
+
+test "real Trellis MCG projection matches independent CPU oracle including blocks" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(256, 256, 10, .Mcg)?
+        assert m.packed_bytes() == 40960
+
+        // Raw packed I16 bytes: 256 tiles x 16*K = 80 u16 words per tile.
+        let packed_words: [u16; 20480] = [0; 20480]
+        for i in 0..20480u64 {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        let suh_bits: [u16; 256] = [0; 256]
+        let svh_bits: [u16; 256] = [0; 256]
+        for i in 0..256u64 {
+            let via = (i * 7 + 3) % 13
+            suh_bits[i] = rounded((via.to_i64() - 6) * 524288i64)
+            let vja = (i * 5 + 11) % 17
+            svh_bits[i] = rounded((vja.to_i64() - 8) * 1048576i64)
+        }
+        let xin: [f32; 256] = [0.0; 256]
+        for i in 0..256u64 {
+            let base = (i % 37).to_f32() - 18.0f32
+            xin[i] = base * 0.03125f32 + (i % 7).to_f32() * 0.00137f32 - 0.0021f32
+        }
+
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let suh = dev.new_buffer(256 * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(256 * 2)?
+        defer svh.close()
+        let xbuf = dev.new_buffer(256 * 4)?
+        defer xbuf.close()
+        let ybuf = dev.new_buffer(256 * 4)?
+        defer ybuf.close()
+        let tmp_in = dev.new_buffer(256 * 2)?
+        defer tmp_in.close()
+        let tmp_out = dev.new_buffer(256 * 2)?
+        defer tmp_out.close()
+        packed.write_u16(0, packed_words)?
+        suh.write_u16(0, suh_bits)?
+        svh.write_u16(0, svh_bits)?
+        xbuf.write_f32(0, xin)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        k.project(enc, m, packed, suh, svh, xbuf, ybuf, tmp_in, tmp_out)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got_y: [f32; 256] = [0.0; 256]
+        ybuf.read_f32(0, mut got_y)?
+
+        // Independent CPU oracle: unpack raw trellis, MCG codebook, permutation.
+        let w: Vec<f32> = Vec.with_capacity<f32>(65536)
+        for i in 0..65536u64 {
+            w.push(0.0f32)
+        }
+        let tiles = 256u64
+        let col_tiles = 16u64
+        let kk = 5u64
+        let tile_words = 16u64 * kk
+        let words_per_tile = 8u64 * kk
+        for tile in 0..tiles {
+            let tile_base = tile * tile_words
+            for t in 0..256u64 {
+                let b0 = t * kk + kk + 256u64 * kk - 16u64
+                let b1 = b0 + 16u64
+                let i0 = b0 / 32u64
+                let i1 = (b1 - 1u64) / 32u64
+                let shift = (i1 + 1u64) * 32u64 - b1
+                let wi0 = i0 % words_per_tile
+                let wi1 = i1 % words_per_tile
+                let a = packed_words[tile_base + 2 * wi0].to_u64()
+                    | (packed_words[tile_base + 2 * wi0 + 1].to_u64() << 16)
+                let b = packed_words[tile_base + 2 * wi1].to_u64()
+                    | (packed_words[tile_base + 2 * wi1 + 1].to_u64() << 16)
+                let merged = (a << 32) | b
+                let state = ((merged >> shift) & 65535u64).to_u16()
+                let row_local = (t / 8 % 4) * 2 + t % 2 + (t / 2 % 2) * 8
+                let col_local = t / 32 + (t / 4 % 2) * 8
+                let row = tile / col_tiles * 16 + row_local
+                let col = tile % col_tiles * 16 + col_local
+                w[row * 256 + col] = half_f32(cpu_word(state.to_u64(), .Mcg))
+            }
+        }
+
+        let norm = 0.08838834764831845f32
+        let work: [f32; 128] = [0.0; 128]
+        let xhat: [f32; 256] = [0.0; 256]
+        for blk in 0..2u64 {
+            for i in 0..128u64 {
+                let col = blk * 128 + i
+                let x_half = half_f32(half_bits_of_f64(xin[col].to_f64()))
+                let s_half = half_f32(suh_bits[col])
+                let product = half_f32(half_bits_of_f64(x_half.to_f64() * s_half.to_f64()))
+                work[i] = product
+            }
+            for stage in 0..4u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                work[i] = half_round_f32(work[i])
+            }
+            for stage in 4..7u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                let rounded = half_round_f32(work[i])
+                let scaled = rounded * norm
+                xhat[blk * 128 + i] = half_round_f32(scaled)
+            }
+        }
+
+        let y_half: [f32; 256] = [0.0; 256]
+        for col in 0..256u64 {
+            let sum = 0.0f32
+            for row in 0..256u64 {
+                sum = sum + xhat[row] * w[row * 256 + col]
+            }
+            y_half[col] = half_round_f32(sum)
+        }
+        let ref_y: [f32; 256] = [0.0; 256]
+        for blk in 0..2u64 {
+            for i in 0..128u64 {
+                work[i] = y_half[blk * 128 + i]
+            }
+            for stage in 0..4u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                work[i] = half_round_f32(work[i])
+            }
+            for stage in 4..7u64 {
+                let stride = 1u64 << stage
+                for pair in 0..64u64 {
+                    let block = pair / stride
+                    let offset = pair % stride
+                    let i = block * stride * 2 + offset
+                    let j = i + stride
+                    let a = work[i]
+                    let b = work[j]
+                    work[i] = a + b
+                    work[j] = a - b
+                }
+            }
+            for i in 0..128u64 {
+                let col = blk * 128 + i
+                let rounded = half_round_f32(work[i])
+                let scaled = rounded * norm
+                let rotated = half_round_f32(scaled)
+                let s_half = half_f32(svh_bits[col])
+                ref_y[col] = half_f32(half_bits_of_f64(rotated.to_f64() * s_half.to_f64()))
+            }
+        }
+        for i in 0..256u64 {
+            let want = ref_y[i]
+            let got = got_y[i]
+            assert (got - want).abs() <= 0.003f32 + want.abs() * 0.004f32
+        }
         ()
     }
 }
