@@ -1,0 +1,182 @@
+namespace exl3bench
+
+// Control: direct indexing, one SIMD group per column. For K4 each uint
+// holds eight symbols, and each state ends at a nibble boundary.
+const CONTROL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void scalar_k4(device const uint* packed [[buffer(0)]], device const half* x [[buffer(1)]],
+                      device half* y [[buffer(2)]], constant uint* shape [[buffer(3)]],
+                      uint id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint col = id / 32;
+    float sum = 0;
+    for (uint row = lane; row < shape[0]; row += 32) {
+        uint tile = (row / 16) * (shape[1] / 16) + col / 16;
+        uint word = (col % 8) * 4 + (row % 8) / 2;
+        uint pos = (col / 8 % 2) * 4 + (row / 8 % 2) * 2 + row % 2;
+        uint prev = packed[tile * 32 + ((word + 31) & 31)];
+        uint cur = packed[tile * 32 + word];
+        ushort state = ushort(((ulong(prev) << 32) | cur) >> (28 - pos * 4));
+        uchar4 bytes = as_type<uchar4>(uint(state) * 0x83dcd12du);
+        half h = half(1024u + bytes.x + bytes.y + bytes.z + bytes.w);
+        half w = fma(h, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+        sum += float(w) * float(x[row]);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) y[col] = half(sum);
+}
+"""
+
+const N: u64 = 4096
+const BATCH: u64 = 8
+const SAMPLES: u64 = 15
+const WARM: u64 = 3
+
+priv struct Samples {
+    gpu: Vec<u64>,
+    wall: Vec<u64>,
+}
+
+priv fn report(label: str, mut times: Samples) needs { std.sys.Stdio } {
+    times.gpu.sort()
+    times.wall.sort()
+    let mid = SAMPLES / 2
+    let gpu = times.gpu[mid]
+    std.sys.Stdio.eprintln("$label: GPU $gpu ns (min ${times.gpu[0]}) | wall ${times.wall[mid]} ns | ${N * N / 2 / gpu} GB/s packed")
+}
+
+priv fn measure(q: metal.Queue, k: exl3.Kernels, control: metal.Pipeline, m: exl3.Matrix,
+                weights: [metal.Buffer], x: metal.Buffer, y: metal.Buffer,
+                fused: bool, record: bool, mut times: Samples) needs { metal.MetalSys } fails { metal.Error } {
+    let shape: [u32; 2] = [N.to_u32(), N.to_u32()]
+    let start = std.perf.now_ns()
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    for i in 0..BATCH {
+        let w = weights[i % weights.len()]
+        if fused {
+            k.qmv(enc, m, w, x, y)?
+        } else {
+            enc.set_pipeline(control)?
+            enc.set_buffer(0, w, 0)?
+            enc.set_buffer(1, x, 0)?
+            enc.set_buffer(2, y, 0)?
+            enc.set_u32s(3, shape)?
+            enc.dispatch(N / 4, 1, 1, 128, 1, 1)?
+        }
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let wall = std.perf.now_ns() - start
+    if record {
+        let gpu = cb.gpu_time_ns()
+        if gpu < BATCH { fail metal.Error { message: "no GPU timestamps" } }
+        times.gpu.push(gpu / BATCH)
+        times.wall.push(wall / BATCH)
+    }
+}
+
+priv fn half_value(bits: u16) -> f32 fails { metal.Error } {
+    let h = bits.to_u64()
+    let e = (h / 1024) % 32
+    if e == 31 { fail metal.Error { message: "non-finite QMV result" } }
+    let units = if e == 0 { h % 1024 } else { (1024 + h % 1024) << (e - 1) }
+    let value = units.to_f32() / 16777216.0f32
+    if h < 32768 { value } else { -value }
+}
+
+priv fn race(dev: metal.Device, q: metal.Queue, k: exl3.Kernels, control: metal.Pipeline,
+             m: exl3.Matrix, weights: [metal.Buffer], x: metal.Buffer)
+    needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let ref = dev.new_buffer(N * 2)?
+    defer ref.close()
+    let out = dev.new_buffer(N * 2)?
+    defer out.close()
+    let before = Samples { gpu: [], wall: [] }
+    let candidate = Samples { gpu: [], wall: [] }
+    let after = Samples { gpu: [], wall: [] }
+    for i in 0..(WARM + SAMPLES) {
+        measure(q, k, control, m, weights, x, ref, false, i >= WARM, mut before)?
+        measure(q, k, control, m, weights, x, out, true, i >= WARM, mut candidate)?
+        measure(q, k, control, m, weights, x, ref, false, i >= WARM, mut after)?
+    }
+    let a: [u16; 4096] = [0; 4096]
+    let b: [u16; 4096] = [0; 4096]
+    ref.read_u16(0, mut a)?
+    out.read_u16(0, mut b)?
+    let max_diff = 0.0f32
+    for j in 0..N {
+        let target = half_value(a[j])?
+        let diff = (half_value(b[j])? - target).abs()
+        if diff > 0.00005f32 + target.abs() * 0.001f32 {
+            fail metal.Error { message: "QMV mismatch at column $j: delta $diff" }
+        }
+        if diff > max_diff { max_diff = diff }
+    }
+    std.sys.Stdio.eprintln("${weights.len() * 8} MiB working set | all $N final outputs checked, max delta $max_diff")
+    report("scalar before", mut before)
+    report("paired       ", mut candidate)
+    report("scalar after ", mut after)
+}
+
+priv fn run() needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+    let q = dev.new_queue()?
+    defer q.close()
+    let k = exl3.Kernels.new(dev)?
+    defer k.close()
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(CONTROL, opts)?
+    defer lib.close()
+    let func = lib.new_function("scalar_k4")?
+    defer func.close()
+    let control = dev.new_pipeline(func)?
+    defer control.close()
+    let m = exl3.Matrix.new(N, N, 8, .Mul1)?
+    let x = dev.new_buffer(N * 2)?
+    defer x.close()
+    let data: [u16; 4096] = [0; 4096]
+    for i in 0..N {
+        data[i] = if (i * 13 + i * i) % 17 < 8 { 0x2c00u16 } else { 0xac00u16 }
+    }
+    x.write_u16(0, data)?
+    let weights: Vec<metal.Buffer> = []
+    defer {
+        for w in move weights { w.close() }
+    }
+    let seed = 113u64
+    for j in 0..BATCH {
+        let w = dev.new_buffer(m.packed_bytes())?
+        weights.push(move w)
+        for block in 0..(m.packed_bytes() / (2 * N)) {
+            for i in 0..N {
+                seed = (seed * 1664525 + 1013904223) & 0xffffffff
+                data[i] = (seed >> 16).to_u16()
+            }
+            weights[j].write_u16(block * N, data)?
+        }
+    }
+    std.sys.Stdio.eprintln("${dev.name()} | EXL3 K4 Mul1 $N x $N | median of $SAMPLES samples, $BATCH dispatches per sample")
+    race(dev, q, k, control, m, weights[0..1], x)?
+    race(dev, q, k, control, m, weights, x)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        try {
+            run()?
+            0u8
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("EXL3: $message")
+                1u8
+            }
+        }
+    }
+}

@@ -1,0 +1,198 @@
+namespace exl3
+
+// Use units of 2^-24 so all finite half codewords and the unrounded
+// Mul1 expression are exact integers. Round once, ties to even.
+priv fn scaled(h: u64) -> i64 {
+    let e = (h >> 10) & 31
+    let frac = h & 1023
+    let n = if e == 0 { frac } else { (1024 + frac) << (e - 1) }
+    if h & 32768 != 0 { -n.to_i64() } else { n.to_i64() }
+}
+
+priv fn rounded(value: i64) -> u16 {
+    let n = if value < 0 { (-value).to_u64() } else { value.to_u64() }
+    let step = 1u64
+    let bias = 0u64
+    while n / step >= 2048 {
+        step = step * 2
+        bias = bias + 1024
+    }
+    let fraction = n / step
+    let rem = n % step
+    if rem * 2 > step || (rem * 2 == step && fraction % 2 == 1) {
+        fraction = fraction + 1
+    }
+    (bias + fraction + (if value < 0 { 32768u64 } else { 0u64 })).to_u16()
+}
+
+priv fn cpu_word(s: u64, book: Codebook) -> u16 {
+    if book == .Mul1 {
+        let v = s * 0x83dcd12du64
+        let sum = (v & 255) + ((v >> 8) & 255) + ((v >> 16) & 255) + ((v >> 24) & 255)
+        return rounded((1024 + sum.to_i64()) * 1774 * 64 - 1329 * 131072)
+    }
+    let v = if book == .Default { s * 89226354 + 64248484 } else { s * 0xcbac1fedu64 }
+    let a = (v & 0x8fff) ^ 0x3b60
+    let b = ((v >> 16) & 0x8fff) ^ 0x3b60
+    rounded(scaled(a) + scaled(b))
+}
+
+priv fn input_sign(i: u64) -> i64 {
+    if (i * 13 + i * i) % 17 < 8 { 1i64 } else { -1i64 }
+}
+
+priv fn check_matrix(dev: metal.Device, q: metal.Queue, k: Kernels, rate: u64, book: Codebook)
+    needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
+    // Nine input tiles exercise a partial final SIMD iteration, three output tiles
+    // distinguish the matrix stride from the tile stride.
+    let m = Matrix.new(144, 48, rate, book)?
+    let n = 144u64 * 48
+    let src = dev.new_buffer(n * 2)?
+    defer src.close()
+    let packed = dev.new_buffer(m.packed_bytes())?
+    defer packed.close()
+    let states = dev.new_buffer(n * 2)?
+    defer states.close()
+    let values = dev.new_buffer(n * 2)?
+    defer values.close()
+    let x = dev.new_buffer(144 * 2)?
+    defer x.close()
+    let y = dev.new_buffer(48 * 2)?
+    defer y.close()
+    let data: [u16; 6912] = [0; 6912]
+    for i in 0..n {
+        data[i] = ((i * 4567 + i * i * 31 + i / 7 + 203) % 65536).to_u16()
+    }
+    let input: [u16; 144] = [0; 144]
+    for i in 0..144u64 {
+        input[i] = if input_sign(i) > 0 { 0x3c00u16 } else { 0xbc00u16 }
+    }
+    src.write_u16(0, data)?
+    x.write_u16(0, input)?
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    k.pack(enc, m, src, packed)?
+    k.decode(enc, m, packed, states, values)?
+    k.qmv(enc, m, packed, x, y)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let got_states: [u16; 6912] = [0; 6912]
+    let got_values: [u16; 6912] = [0; 6912]
+    let got_y: [u16; 48] = [0; 48]
+    states.read_u16(0, mut got_states)?
+    values.read_u16(0, mut got_values)?
+    y.read_u16(0, mut got_y)?
+    let words: Vec<u16> = []
+    for i in 0..(m.packed_bytes() / 2) {
+        words.push(0)
+    }
+    packed.read_u16(0, mut words)?
+    let sums: [i64; 48] = [0; 48]
+    for tile in 0..27u64 {
+        let history = 0u64
+        let base = tile * 256
+        // Seed the rolling register with the last 16 symbols of this tile.
+        for i in 240u64..256u64 {
+            let width = (rate + i % 2) / 2
+            history = ((history << width) | (data[base + i].to_u64() % (1u64 << width))) & 65535
+        }
+        let bits = 0u64
+        for i in 0..256u64 {
+            let width = (rate + i % 2) / 2
+            for b in 0..width {
+                let bit = (data[base + i].to_u64() >> (width - 1 - b)) & 1
+                history = ((history << 1) | bit) & 65535
+                bits = bits + 1
+                if bits % 16 == 0 {
+                    let index = tile * 8 * rate + ((bits / 16 - 1) ^ 1)
+                    assert words[index].to_u64() == history
+                }
+            }
+            assert got_states[base + i].to_u64() == history
+            let expected = cpu_word(history, book)
+            assert got_values[base + i] == expected
+            let row = tile / 3 * 16 + (i / 8 % 4) * 2 + i % 2 + (i / 2 % 2) * 8
+            let col = tile % 3 * 16 + i / 32 + (i / 4 % 2) * 8
+            sums[col] = sums[col] + input_sign(row) * scaled(expected.to_u64())
+        }
+    }
+    for col in 0..48u64 {
+        let want = sums[col].to_f32() / 16777216.0f32
+        let got = scaled(got_y[col].to_u64()).to_f32() / 16777216.0f32
+        assert (got - want).abs() <= 0.00001f32 + want.abs() * 0.0005f32
+    }
+}
+
+test "packed words, circular states, codebooks and fused QMV match CPU for all EXL3 rates" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        for rate in 2u64..17u64 {
+            if rate % 2 == 0 {
+                check_matrix(dev, q, k, rate, .Default)?
+                check_matrix(dev, q, k, rate, .Mcg)?
+            }
+            if rate % 2 == 0 || rate <= 7 {
+                check_matrix(dev, q, k, rate, .Mul1)?
+            }
+        }
+        ()
+    }
+}
+
+test "shape checks reject invalid dimensions, fractional codebooks and overflow" {
+    let bad_dim = try {
+        let _ = Matrix.new(16, 15, 8, .Default)?
+        false
+    } catch { metal.Error { message } => message.contains("dimensions") }
+    assert bad_dim
+    let bad_book = try {
+        let _ = Matrix.new(16, 16, 5, .Mcg)?
+        false
+    } catch { metal.Error { message } => message.contains("Mul1") }
+    assert bad_book
+    let overflow = try {
+        let _ = Matrix.new(65536, 65536, 6, .Mul1)?
+        false
+    } catch { metal.Error { message } => message.contains("indexing") }
+    assert overflow
+}
+
+test "EXL3 buffers are checked before encoding" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let m = Matrix.new(16, 16, 5, .Mul1)?
+        assert m.packed_bytes() == 80
+        let q = dev.new_queue()?
+        defer q.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let small = dev.new_buffer(79)?
+        defer small.close()
+        let x = dev.new_buffer(32)?
+        defer x.close()
+        let y = dev.new_buffer(32)?
+        defer y.close()
+        let rejected = try {
+            k.qmv(enc, m, small, x, y)?
+            false
+        } catch { metal.Error { message } => message.contains("too small") }
+        assert rejected
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        ()
+    }
+}

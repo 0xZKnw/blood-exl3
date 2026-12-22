@@ -1,0 +1,15 @@
+Package {
+    name: "exl3_example"
+    src: "."
+    entry: "exl3bench.main"
+    caps: [.Stdio]
+    ffi: Ffi { symbols: ["bm_*"] }
+    deps: [
+        Dep {
+            name: "metal"
+            source: .Git { url: "https://github.com/0xZKnw/blood-metal.git", rev: "2025918895c8aafa4c922ef2b42a750bfdf07468", path: "metal" }
+            allow_ffi: true
+        }
+        Dep { name: "exl3", allow_ffi: true }
+    ]
+}

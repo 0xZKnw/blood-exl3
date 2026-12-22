@@ -1,0 +1,95 @@
+namespace exl3
+
+// ExLlamaV3 serialized format and procedural codebooks (see NOTICE.md).
+const EXL3_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Shape { uint rows, cols, rate2, book; };
+
+// Adjacent symbols occupy rate2 bits together, even for fractional rates.
+// One writer per little-endian uint. The earliest stream bit is bit 31.
+kernel void pack_tiles(device const ushort* symbols [[buffer(0)]],
+                       device uint* packed [[buffer(1)]], constant Shape& m [[buffer(2)]],
+                       uint word [[thread_position_in_grid]]) {
+    uint rate = m.rate2;
+    if (word >= (m.rows * m.cols / 64) * rate) return;
+    uint pair = (word * 32ul) / rate;
+    uint skip = (word * 32ul) % rate;
+    uint odd = (rate + 1) / 2;
+    uint bits = 0;
+    for (uint left = 32; left != 0; ++pair) {
+        uint v = (uint(symbols[2 * pair]) << odd) |
+                 (uint(symbols[2 * pair + 1]) & ((1u << odd) - 1));
+        uint n = min(left, rate - skip);
+        bits = (bits << n) | ((v >> (rate - skip - n)) & ((1u << n) - 1));
+        left -= n;
+        skip = 0;
+    }
+    packed[word] = bits;
+}
+
+// Low 32 bits of the stream ending at 'end' (exclusive). Never read
+// the previous tile, even for the first symbol of a new tile.
+inline uint window(device const uint* tile, uint rate, uint end) {
+    uint i = (end - 1) >> 5;
+    uint prev = i == 0 ? 4 * rate - 1 : i - 1;
+    return uint(((ulong(tile[prev]) << 32) | tile[i]) >> ((0u - end) & 31));
+}
+
+inline half lookup(ushort s, uint book) {
+    if (book == 2) {
+        uint v = uint(s) * 0x83dcd12du;
+        uint sums = (v & 0x00ff00ffu) + ((v >> 8) & 0x00ff00ffu);
+        half h = half(1024 + (sums & 65535) + (sums >> 16));
+        return fma(h, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+    }
+    uint v = book == 0 ? uint(s) * 89226354u + 64248484u : uint(s) * 0xcbac1fedu;
+    half2 pair = as_type<half2>((v & 0x8fff8fffu) ^ 0x3b603b60u);
+    return pair.x + pair.y;
+}
+
+kernel void decode_tiles(device const uint* packed [[buffer(0)]],
+                         device ushort* states [[buffer(1)]], device half* values [[buffer(2)]],
+                         constant Shape& m [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint end = (((i & 255) + 1) * m.rate2) / 2;
+    ushort s = ushort(window(packed + (i / 256) * (4 * m.rate2), m.rate2, end));
+    states[i] = s;
+    values[i] = lookup(s, m.book);
+}
+
+// Four consecutive states span <=32 bits through K=5. For larger rates
+// split at the second symbol. All shifts here are strictly below 32.
+inline float4 weights(device const uint* tile, uint end, uint rate, uint book) {
+    uint lo = window(tile, rate, end);
+    uint hi = rate <= 10 ? lo >> rate : window(tile, rate, end - rate);
+    uint odd = (rate + 1) / 2;
+    return float4(lookup(ushort(hi >> odd), book), lookup(ushort(hi), book),
+                  lookup(ushort(lo >> odd), book), lookup(ushort(lo), book));
+}
+
+// One SIMD group accumulates columns c and c+8. Each lane consumes eight
+// adjacent states and reuses the same four input elements for both columns.
+kernel void qmv(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                device half* y [[buffer(2)]], constant Shape& m [[buffer(3)]],
+                uint group [[threadgroup_position_in_grid]],
+                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint pair = group * 4 + simd;
+    uint c = pair & 7;
+    uint r = lane & 3;
+    uint end = ((c * 4 + r) * 4 + 2) * m.rate2;
+    float2 acc = 0;
+    for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+        uint tile = t * (m.cols / 16) + pair / 8;
+        device const uint* w = packed + tile * (4 * m.rate2);
+        float4 a = float4(half4(x[t * 8 + r], x[t * 8 + r + 4]));
+        acc.x += dot(a, weights(w, end, m.rate2, m.book));
+        acc.y += dot(a, weights(w, end + 2 * m.rate2, m.rate2, m.book));
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        uint j = (pair / 8) * 16 + c;
+        y[j] = half(acc.x);
+        y[j + 8] = half(acc.y);
+    }
+}
+"""
