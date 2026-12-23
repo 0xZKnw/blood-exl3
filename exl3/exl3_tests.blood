@@ -1237,3 +1237,321 @@ test "coalesced wide qmm and K7 parity match prior qmv bit-for-bit" {
         ()
     }
 }
+
+test "MPP qmm and project_batch match baseline on synthetic EXL3 data" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        match move Mpp.new(dev) {
+            .None => (),
+            .Some(mpp) => {
+                defer mpp.close()
+                let rows = 128u64
+                let cols = 256u64
+                let packed = dev.new_buffer(rows * cols / 16 * 14)?
+                defer packed.close()
+                let packed_words: [u16; 14336] = [0; 14336]
+                for i in 0..14336u64 {
+                    packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+                }
+                packed.write_u16(0, packed_words)?
+                let xb = dev.new_buffer(16 * rows * 2)?
+                defer xb.close()
+                let xin: [u16; 2048] = [0; 2048]
+                for i in 0..2048u64 {
+                    let code = (i * 13 + 5) % 8
+                    xin[i] = if code == 0 { 0u16 } else if code == 1 { 0x3c00u16 } else if code == 2 { 0xbc00u16 } else if code == 3 { 0x3800u16 } else if code == 4 { 0xb800u16 } else if code == 5 { 0x3400u16 } else if code == 6 { 0xb400u16 } else { 0x3a00u16 }
+                }
+                xb.write_u16(0, xin)?
+                let yref = dev.new_buffer(16 * cols * 2)?
+                defer yref.close()
+                let ympp = dev.new_buffer(16 * cols * 2)?
+                defer ympp.close()
+                let got: [u16; 4096] = [0; 4096]
+                let want: [u16; 4096] = [0; 4096]
+                for rate2 in [8u64, 10u64, 12u64, 14u64] {
+                    let m = Matrix.new(rows, cols, rate2, .Mcg)?
+                    for batch in [8u64, 16u64] {
+                        for splits in [1u64, 2u64, 4u64, 8u64] {
+                            let cb = q.new_command_buffer()?
+                            let enc = cb.compute_encoder()?
+                            k.qmm(enc, m, packed, xb, yref, batch)?
+                            mpp.qmm_splits(enc, m, packed, xb, ympp, batch, splits)?
+                            enc.end()?
+                            cb.commit()?
+                            cb.wait()?
+                            enc.close()
+                            cb.close()
+                            yref.read_u16(0, mut got)?
+                            ympp.read_u16(0, mut want)?
+                            for i in 0..(batch * cols) {
+                                assert got[i] == want[i]
+                            }
+                        }
+                    }
+                    let cb = q.new_command_buffer()?
+                    let enc = cb.compute_encoder()?
+                    k.qmm(enc, m, packed, xb, yref, 16)?
+                    mpp.qmm(enc, m, packed, xb, ympp, 16)?
+                    enc.end()?
+                    cb.commit()?
+                    cb.wait()?
+                    enc.close()
+                    cb.close()
+                    yref.read_u16(0, mut got)?
+                    ympp.read_u16(0, mut want)?
+                    for i in 0..(16 * cols) {
+                        assert got[i] == want[i]
+                    }
+                }
+                // Complete projection path (Hadamard prologue/epilogue + MPP qmm).
+                let mproj = Matrix.new(128, 128, 10, .Mcg)?
+                let xp = dev.new_buffer(16 * 128 * 4)?
+                defer xp.close()
+                let yp_ref = dev.new_buffer(16 * 128 * 4)?
+                defer yp_ref.close()
+                let yp_mpp = dev.new_buffer(16 * 128 * 4)?
+                defer yp_mpp.close()
+                let suh = dev.new_buffer(128 * 2)?
+                defer suh.close()
+                let svh = dev.new_buffer(128 * 2)?
+                defer svh.close()
+                let ti = dev.new_buffer(16 * 128 * 2)?
+                defer ti.close()
+                let to = dev.new_buffer(16 * 128 * 2)?
+                defer to.close()
+                let xvals: [f32; 2048] = [0.0; 2048]
+                for i in 0..2048u64 {
+                    xvals[i] = (((i * 7 + 3) % 19).to_i64() - 9).to_f32() * 0.0625f32
+                }
+                xp.write_f32(0, xvals)?
+                let scales: [u16; 128] = [0; 128]
+                for i in 0..128u64 {
+                    scales[i] = if i % 3 == 0 { 0x3800u16 } else if i % 3 == 1 { 0x3400u16 } else { 0xb800u16 }
+                }
+                suh.write_u16(0, scales)?
+                svh.write_u16(0, scales)?
+                let out_ref: [f32; 2048] = [0.0; 2048]
+                let out_mpp: [f32; 2048] = [0.0; 2048]
+                for batch in [8u64, 16u64] {
+                    let cb = q.new_command_buffer()?
+                    let enc = cb.compute_encoder()?
+                    k.project_batch(enc, mproj, packed, suh, svh, xp, yp_ref, ti, to, batch)?
+                    mpp.project_batch(k, enc, mproj, packed, suh, svh, xp, yp_mpp, ti, to, batch, 8)?
+                    enc.end()?
+                    cb.commit()?
+                    cb.wait()?
+                    enc.close()
+                    cb.close()
+                    yp_ref.read_f32(0, mut out_ref)?
+                    yp_mpp.read_f32(0, mut out_mpp)?
+                    for i in 0..(batch * 128) {
+                        let diff = (out_ref[i] - out_mpp[i]).abs()
+                        assert diff <= 0.01f32 + out_ref[i].abs() * 0.005f32
+                    }
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "MPP validation rejects invalid shapes, buffers and splits" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        match move Mpp.new(dev) {
+            .None => (),
+            .Some(mpp) => {
+                defer mpp.close()
+                let m = Matrix.new(128, 128, 10, .Mcg)?
+                let bad_book = Matrix.new(128, 128, 10, .Default)?
+                let bad_mul = Matrix.new(128, 128, 8, .Mul1)?
+                let bad_rate = Matrix.new(128, 128, 6, .Mcg)?
+                let bad_rows = Matrix.new(48, 128, 10, .Mcg)?
+                let bad_cols = Matrix.new(128, 144, 10, .Mcg)?
+                let bad_project = Matrix.new(64, 128, 10, .Mcg)?
+                let packed = dev.new_buffer(128 * 128 / 16 * 10)?
+                defer packed.close()
+                let small_packed = dev.new_buffer(1024)?
+                defer small_packed.close()
+                let x = dev.new_buffer(16 * 128 * 2)?
+                defer x.close()
+                let small_x = dev.new_buffer(8 * 128 * 2)?
+                defer small_x.close()
+                let y = dev.new_buffer(16 * 128 * 2)?
+                defer y.close()
+                let f32buf = dev.new_buffer(16 * 128 * 4)?
+                defer f32buf.close()
+                let tiny_f32 = dev.new_buffer(8 * 128 * 4)?
+                defer tiny_f32.close()
+                let suh = dev.new_buffer(128 * 2)?
+                defer suh.close()
+                let svh = dev.new_buffer(128 * 2)?
+                defer svh.close()
+                let tmp16 = dev.new_buffer(16 * 128 * 2)?
+                defer tmp16.close()
+                let tmp8 = dev.new_buffer(8 * 128 * 2)?
+                defer tmp8.close()
+                let cb = q.new_command_buffer()?
+                defer cb.close()
+                let enc = cb.compute_encoder()?
+                defer enc.close()
+                let zero_batch = try {
+                    mpp.qmm_splits(enc, m, packed, x, y, 0, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP qmm batch") }
+                assert zero_batch
+                let big_batch = try {
+                    mpp.qmm_splits(enc, m, packed, x, y, 17, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP qmm batch") }
+                assert big_batch
+                let default_book = try {
+                    mpp.qmm_splits(enc, bad_book, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert default_book
+                let mul1_book = try {
+                    mpp.qmm_splits(enc, bad_mul, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert mul1_book
+                let rate = try {
+                    mpp.qmm_splits(enc, bad_rate, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("requires MCG") }
+                assert rate
+                let bad_split = try {
+                    mpp.qmm_splits(enc, m, packed, x, y, 8, 3)?
+                    false
+                } catch { metal.Error { message } => message.contains("splits") }
+                assert bad_split
+                let tiling = try {
+                    mpp.qmm_splits(enc, bad_rows, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("16*splits") }
+                assert tiling
+                let columns = try {
+                    mpp.qmm_splits(enc, bad_cols, packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("32-column") }
+                assert columns
+                let short_x = try {
+                    mpp.qmm_splits(enc, m, packed, small_x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("qmm buffer too small") }
+                assert short_x
+                let short_packed = try {
+                    mpp.qmm_splits(enc, m, small_packed, x, y, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("qmm buffer too small") }
+                assert short_packed
+                let unaligned = try {
+                    mpp.project_batch(k, enc, bad_project, packed, suh, svh, f32buf, f32buf, tmp16, tmp16, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("128-aligned") }
+                assert unaligned
+                let project_batch = try {
+                    mpp.project_batch(k, enc, m, packed, suh, svh, f32buf, f32buf, tmp16, tmp16, 17, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP project batch") }
+                assert project_batch
+                let short_tmp = try {
+                    mpp.project_batch(k, enc, m, packed, suh, svh, f32buf, f32buf, tmp8, tmp16, 8, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP project buffer too small") }
+                assert short_tmp
+                let short_input = try {
+                    mpp.project_batch(k, enc, m, packed, suh, svh, tiny_f32, f32buf, tmp16, tmp16, 16, 8)?
+                    false
+                } catch { metal.Error { message } => message.contains("MPP project buffer too small") }
+                assert short_input
+                enc.end()?
+                cb.commit()?
+                cb.wait()?
+                ()
+            }
+        }
+        ()
+    }
+}
+
+test "Kernels.new and project_batch work without creating Mpp" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let m = Matrix.new(128, 128, 10, .Mcg)?
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let packed_words: [u16; 5120] = [0; 5120]
+        for i in 0..5120u64 {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        packed.write_u16(0, packed_words)?
+        let x = dev.new_buffer(16 * 128 * 4)?
+        defer x.close()
+        let yb = dev.new_buffer(16 * 128 * 4)?
+        defer yb.close()
+        let y1 = dev.new_buffer(128 * 4)?
+        defer y1.close()
+        let suh = dev.new_buffer(128 * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(128 * 2)?
+        defer svh.close()
+        let ti = dev.new_buffer(16 * 128 * 2)?
+        defer ti.close()
+        let to_in = dev.new_buffer(16 * 128 * 2)?
+        defer to_in.close()
+        let to_out = dev.new_buffer(16 * 128 * 2)?
+        defer to_out.close()
+        let xvals: [f32; 2048] = [0.0; 2048]
+        for i in 0..2048u64 {
+            xvals[i] = (((i * 5 + 1) % 17).to_i64() - 8).to_f32() * 0.0625f32
+        }
+        x.write_f32(0, xvals)?
+        let scales: [u16; 128] = [0; 128]
+        for i in 0..128u64 { scales[i] = 0x3800u16 }
+        suh.write_u16(0, scales)?
+        svh.write_u16(0, scales)?
+        let cb = q.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        k.project_batch(enc, m, packed, suh, svh, x, yb, ti, to_in, 16)?
+        // One row through the single-project path on the same scratch layout.
+        let row_x = dev.new_buffer(128 * 4)?
+        defer row_x.close()
+        let row_ti = dev.new_buffer(128 * 2)?
+        defer row_ti.close()
+        let row_to = dev.new_buffer(128 * 2)?
+        defer row_to.close()
+        let row_vals: [f32; 128] = [0.0; 128]
+        for i in 0..128u64 { row_vals[i] = xvals[i] }
+        row_x.write_f32(0, row_vals)?
+        k.project(enc, m, packed, suh, svh, row_x, y1, row_ti, row_to)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        let got_batch: [f32; 256] = [0.0; 256]
+        let got_one: [f32; 128] = [0.0; 128]
+        yb.read_f32(0, mut got_batch)?
+        y1.read_f32(0, mut got_one)?
+        for c in 0..128u64 {
+            assert got_batch[c] == got_one[c]
+        }
+        ()
+    }
+}

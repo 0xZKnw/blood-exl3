@@ -39,6 +39,29 @@ of 16. `rate2` is **twice** the bits per weight: 2, 4, …, 16 for `.Default`,
   per group, reusing decoded weights and matching the scalar accumulation
   order bit for bit); partial batches and narrow matrices keep the general
   path. `batch * rows` and `batch * cols` must fit 32-bit indexing.
+- **Optional MPP/TensorOps path (Apple M5, macOS 26.3+)**:
+  `Mpp.new(dev)` compiles 16 Metal 4 `mpp::tensor_ops::matmul2d`
+  kernels (`half × half → float`) and returns `Option<Mpp>`. It returns
+  `.None` on other GPUs or when MetalPerformancePrimitives is unavailable;
+  `Kernels.new` itself never requires MPP and keeps working on every Metal
+  device. `Mpp.qmm(enc, m, packed, x, y, batch)` and
+  `Mpp.qmm_splits(enc, m, packed, x, y, batch, splits)` compute `Y = X W`
+  for MCG K=4..7 (`rate2` 8/10/12/14), `batch` 1..=16, split-K `splits`
+  1/2/4/8, `rows % (16 * splits) == 0` and `cols % 32 == 0`. Weights are
+  decoded on the fly from the same packed trellis tiles into a threadgroup
+  `16×32` half tile per warp, then multiplied by `matmul2d` over 16 padded
+  input rows; `x` must therefore hold 16 readable rows, and only rows
+  `< batch` are written to `y`. `Mpp.project_batch(kernels, enc, m, packed,
+  suh, svh, x, y, tmp_in, tmp_out, batch, splits)` performs the same
+  block-128 Hadamard projection as `Kernels.project_batch` but with the MPP
+  inner product; `tmp_in` must hold 16 rows and rows/cols must be 128-aligned.
+  The MPP path uses a different floating-point reduction order (TensorOps
+  accumulation plus split-K partial sums) than `qmv`/`qmm`: it is slightly
+  lossy and must not be used where bitwise parity with the baseline path is
+  required. On LFM3 it is used only for prefill `batch >= 8`; batch 4
+  verification stays on the baseline path. Typical decode is exact in
+  synthetic parity tests, while real-model logits differ by ~0.5 % maximum
+  relative error (top-1/top-5 normally unchanged).
 - `kernels.scale(enc, data, scales, vectors, width)?` scales a row-major FP16
   `data [vectors, width]` in place by FP32 `scales [width]`, computing in FP32
   and rounding to FP16. `vectors` and `width` are arbitrary positive values
@@ -99,7 +122,13 @@ responsible for matching its quantization convention to the order above.
 
 Tests compare all 27 supported combinations to a CPU reference, including
 batched `qmm` with an odd batch size, plus deterministic scale and Hadamard
-cases against independent CPU references. Batched projection is checked
+cases against independent CPU references. Optional MPP tests check exact
+synthetic parity for MCG K=4..7 across batches 8/16 and splits 1/2/4/8,
+validation/rejection of invalid shapes, buffers and splits, and the baseline
+`Kernels.new`/`project_batch` API without creating `Mpp`. The MPP tests are
+conditional: they skip themselves when `Mpp.new(dev)` returns `.None`, so
+`blood test exl3 --release` still passes on Metal devices without TensorOps.
+MPP requires an Apple M5 family GPU and macOS 26.3 or newer. Batched projection is checked
 bitwise against separate projections for batches 1, 2, 4, 7, 8, 9, 16 and 17,
 and a coalesced wide `qmm` / K7 parity test checks batches 2, 3, 4, 8 and 16
 bit for bit against the scalar-order kernel. Invalid shape, buffer, batch and
