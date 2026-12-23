@@ -8,6 +8,7 @@ struct Shape { uint rows, cols, rate2, book; };
 struct ScaleShape { uint width, total; };
 struct HadShape { uint n, tg; };
 struct QmmShape { uint rows, cols, rate2, book, batch; };
+struct ProjectShape { uint width, blocks; };
 
 // Adjacent symbols occupy rate2 bits together, even for fractional rates.
 // One writer per little-endian uint. The earliest stream bit is bit 31.
@@ -269,6 +270,46 @@ kernel void project_out(device const half* tmp [[buffer(0)]],
     half rounded = half(work[tid]);
     half rotated = half(float(rounded) * 0.08838834764831845f);
     half scaled = rotated * svh[col];
+    y[col] = float(scaled);
+}
+
+// Batched variants of the block-128 input/output projections. Threadgroup gid
+// covers row gid / blocks and block gid % blocks, using the same arithmetic as
+// project_in/project_out so each row matches an unbatched projection bitwise.
+kernel void project_in_batch(device const float* x [[buffer(0)]],
+                             device const half* suh [[buffer(1)]],
+                             device half* tmp [[buffer(2)]],
+                             constant ProjectShape& m [[buffer(3)]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint gid [[threadgroup_position_in_grid]]) {
+    threadgroup float work[128];
+    uint block = gid % m.blocks;
+    uint local = block * 128u + tid;
+    uint col = (gid / m.blocks) * m.width + local;
+    half scaled = half(x[col]) * suh[local];
+    work[tid] = float(scaled);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    fwht128_rounded(work, tid);
+    half rounded = half(work[tid]);
+    tmp[col] = half(float(rounded) * 0.08838834764831845f);
+}
+
+kernel void project_out_batch(device const half* tmp [[buffer(0)]],
+                              device const half* svh [[buffer(1)]],
+                              device float* y [[buffer(2)]],
+                              constant ProjectShape& m [[buffer(3)]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint gid [[threadgroup_position_in_grid]]) {
+    threadgroup float work[128];
+    uint block = gid % m.blocks;
+    uint local = block * 128u + tid;
+    uint col = (gid / m.blocks) * m.width + local;
+    work[tid] = float(tmp[col]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    fwht128_rounded(work, tid);
+    half rounded = half(work[tid]);
+    half rotated = half(float(rounded) * 0.08838834764831845f);
+    half scaled = rotated * svh[local];
     y[col] = float(scaled);
 }
 """

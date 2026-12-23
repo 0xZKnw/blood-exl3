@@ -57,6 +57,17 @@ of 16. `rate2` is **twice** the bits per weight: 2, 4, …, 16 for `.Default`,
   FP16 `tmp_out`; apply the same block-128 Hadamard to `tmp_out`, multiply by
   FP16 `svh`, and widen the FP16 product to FP32 `y`. Block size is 128 for
   every dimension (for example 7680 is 60 blocks), not a full-row transform.
+- `kernels.project_batch(enc, matrix, packed, suh, svh, x, y, tmp_in,
+  tmp_out, batch)?` applies the same projection to a row-major FP32 batch
+  `x [batch, rows]` -> `y [batch, cols]` with shared `packed`, `suh [rows]`
+  and `svh [cols]`. `tmp_in` and `tmp_out` are FP16 scratch buffers sized
+  `batch * rows` and `batch * cols` elements. Each row uses the same block-128
+  forward transforms and shared-weight multiplication; `batch` is
+  `1..=4294967295` with `batch * rows` and `batch * cols` within 32-bit element
+  indexing. Batch 1 delegates to `project` (and therefore `qmv`); larger
+  batches use batched block-128 kernels and `qmm`, and each row is bitwise
+  identical to a separate `project` call. All buffers must be distinct and
+  non-overlapping.
 
 A typical EXL3-style projection composition on one compute encoder is:
 pre-scale `X [batch, rows]` (`scale(..., batch, rows)`), rotate input channels
@@ -78,7 +89,9 @@ responsible for matching its quantization convention to the order above.
 
 Tests compare all 27 supported combinations to a CPU reference, including
 batched `qmm` with an odd batch size, plus deterministic scale and Hadamard
-cases against independent CPU references. The benchmark compares against a
-scalar Metal K4 Mul1 control on synthetic data, with three warmups and 15
-interleaved samples per variant. It measures one operation; it does not measure
-model throughput. See [format attribution](exl3/NOTICE.md).
+cases against independent CPU references. Batched projection is checked
+bitwise against separate projections for batches 1, 2, 4 and 7, with invalid
+shape, buffer, batch and indexing-overflow cases rejected. The benchmark
+compares against a scalar Metal K4 Mul1 control on synthetic data, with three
+warmups and 15 interleaved samples per variant. It measures one operation; it
+does not measure model throughput. See [format attribution](exl3/NOTICE.md).

@@ -786,3 +786,172 @@ test "real Trellis MCG projection matches independent CPU oracle including block
         ()
     }
 }
+
+const PB_ROWS: u64 = 256
+const PB_COLS: u64 = 384
+const PB_WORDS: u64 = 30720
+const PB_MAX_BATCH: u64 = 7
+
+test "batched projection matches separate projections bitwise for batches 1, 2, 4 and 7" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let m = Matrix.new(PB_ROWS, PB_COLS, 10, .Mcg)?
+
+        let packed_words: [u16; 30720] = [0; 30720]
+        for i in 0..PB_WORDS {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        let suh_bits: [u16; 256] = [0; 256]
+        for i in 0..PB_ROWS {
+            let via = (i * 7 + 3) % 13
+            suh_bits[i] = rounded((via.to_i64() - 6) * 524288i64)
+        }
+        let svh_bits: [u16; 384] = [0; 384]
+        for i in 0..PB_COLS {
+            let vja = (i * 5 + 11) % 17
+            svh_bits[i] = rounded((vja.to_i64() - 8) * 1048576i64)
+        }
+        let xin: [f32; 1792] = [0.0; 1792]
+        for b in 0..PB_MAX_BATCH {
+            for r in 0..PB_ROWS {
+                let base = ((b * 13 + r * 7) % 37).to_f32() - 18.0f32
+                xin[b * PB_ROWS + r] = base * 0.03125f32 + ((b + r) % 7).to_f32() * 0.00137f32 - 0.0021f32
+            }
+        }
+
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let suh = dev.new_buffer(PB_ROWS * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(PB_COLS * 2)?
+        defer svh.close()
+        let xbuf = dev.new_buffer(PB_MAX_BATCH * PB_ROWS * 4)?
+        defer xbuf.close()
+        let ybuf = dev.new_buffer(PB_MAX_BATCH * PB_COLS * 4)?
+        defer ybuf.close()
+        let tmp_in = dev.new_buffer(PB_MAX_BATCH * PB_ROWS * 2)?
+        defer tmp_in.close()
+        let tmp_out = dev.new_buffer(PB_MAX_BATCH * PB_COLS * 2)?
+        defer tmp_out.close()
+        let xrow = dev.new_buffer(PB_ROWS * 4)?
+        defer xrow.close()
+        let yrow = dev.new_buffer(PB_COLS * 4)?
+        defer yrow.close()
+        let tmp_in_row = dev.new_buffer(PB_ROWS * 2)?
+        defer tmp_in_row.close()
+        let tmp_out_row = dev.new_buffer(PB_COLS * 2)?
+        defer tmp_out_row.close()
+        packed.write_u16(0, packed_words)?
+        suh.write_u16(0, suh_bits)?
+        svh.write_u16(0, svh_bits)?
+        xbuf.write_f32(0, xin)?
+
+        let batches: [u64; 4] = [1, 2, 4, 7]
+        for bi in 0..4u64 {
+            let batch = batches[bi]
+            let cb = q.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            k.project_batch(enc, m, packed, suh, svh, xbuf, ybuf, tmp_in, tmp_out, batch)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            enc.close()
+            cb.close()
+            let got_batch: [f32; 2688] = [0.0; 2688]
+            ybuf.read_f32(0, mut got_batch)?
+            for b in 0..batch {
+                let row: [f32; 256] = [0.0; 256]
+                for r in 0..PB_ROWS {
+                    row[r] = xin[b * PB_ROWS + r]
+                }
+                xrow.write_f32(0, row)?
+                let cb_row = q.new_command_buffer()?
+                let enc_row = cb_row.compute_encoder()?
+                k.project(enc_row, m, packed, suh, svh, xrow, yrow, tmp_in_row, tmp_out_row)?
+                enc_row.end()?
+                cb_row.commit()?
+                cb_row.wait()?
+                enc_row.close()
+                cb_row.close()
+                let want: [f32; 384] = [0.0; 384]
+                yrow.read_f32(0, mut want)?
+                for c in 0..PB_COLS {
+                    assert got_batch[b * PB_COLS + c].to_bits() == want[c].to_bits()
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "batched projection validates batch, buffers, alignment and 32-bit indexing" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let m = Matrix.new(128, 128, 8, .Default)?
+        let packed = dev.new_buffer(m.packed_bytes())?
+        defer packed.close()
+        let suh = dev.new_buffer(128 * 2)?
+        defer suh.close()
+        let svh = dev.new_buffer(128 * 2)?
+        defer svh.close()
+        let x = dev.new_buffer(128 * 4)?
+        defer x.close()
+        let y = dev.new_buffer(128 * 4)?
+        defer y.close()
+        let tmp_in = dev.new_buffer(128 * 2)?
+        defer tmp_in.close()
+        let tmp_out = dev.new_buffer(128 * 2)?
+        defer tmp_out.close()
+
+        let zero_batch = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 0)?
+            false
+        } catch { metal.Error { message } => message.contains("project batch") }
+        assert zero_batch
+        let huge_batch = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 4294967296)?
+            false
+        } catch { metal.Error { message } => message.contains("project batch") }
+        assert huge_batch
+        let overflow_rows = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 4294967295)?
+            false
+        } catch { metal.Error { message } => message.contains("exceeds 32-bit indexing") }
+        assert overflow_rows
+        let m256 = Matrix.new(128, 256, 8, .Default)?
+        let overflow_cols = try {
+            k.project_batch(enc, m256, packed, suh, svh, x, y, tmp_in, tmp_out, 16777216)?
+            false
+        } catch { metal.Error { message } => message.contains("exceeds 32-bit indexing") }
+        assert overflow_cols
+        let small_batch_buffers = try {
+            k.project_batch(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, 2)?
+            false
+        } catch { metal.Error { message } => message.contains("project buffer too small") }
+        assert small_batch_buffers
+        let m16 = Matrix.new(16, 16, 8, .Default)?
+        let unaligned = try {
+            k.project_batch(enc, m16, packed, suh, svh, x, y, tmp_in, tmp_out, 1)?
+            false
+        } catch { metal.Error { message } => message.contains("128-aligned") }
+        assert unaligned
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        ()
+    }
+}

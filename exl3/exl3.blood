@@ -52,6 +52,8 @@ pub struct Kernels {
     qmm_pipe: metal.Pipeline,
     project_in_pipe: metal.Pipeline,
     project_out_pipe: metal.Pipeline,
+    project_in_batch_pipe: metal.Pipeline,
+    project_out_batch_pipe: metal.Pipeline,
 }
 
 priv fn pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
@@ -86,10 +88,17 @@ pub fn Kernels.new(dev: metal.Device) -> Kernels needs { metal.MetalSys } fails 
     let project_in_pipe = pipeline(dev, lib, "project_in")?
     errdefer project_in_pipe.close()
     let project_out_pipe = pipeline(dev, lib, "project_out")?
-    Kernels { pack_pipe, decode_pipe, qmv_pipe, scale_pipe, hadamard_pipe, qmm_pipe, project_in_pipe, project_out_pipe }
+    errdefer project_out_pipe.close()
+    let project_in_batch_pipe = pipeline(dev, lib, "project_in_batch")?
+    errdefer project_in_batch_pipe.close()
+    let project_out_batch_pipe = pipeline(dev, lib, "project_out_batch")?
+    errdefer project_out_batch_pipe.close()
+    Kernels { pack_pipe, decode_pipe, qmv_pipe, scale_pipe, hadamard_pipe, qmm_pipe, project_in_pipe, project_out_pipe, project_in_batch_pipe, project_out_batch_pipe }
 }
 
 pub fn Kernels.close(move k: Kernels) needs { metal.MetalSys } {
+    k.project_out_batch_pipe.close()
+    k.project_in_batch_pipe.close()
     k.project_out_pipe.close()
     k.project_in_pipe.close()
     k.qmm_pipe.close()
@@ -257,4 +266,50 @@ pub fn Kernels.project(k: Kernels, enc: metal.Encoder, m: Matrix, packed: metal.
     enc.set_buffer(1, svh, 0)?
     enc.set_buffer(2, y, 0)?
     enc.dispatch(m.cols / 128, 1, 1, 128, 1, 1)?
+}
+
+/// Batched form of project for row-major FP32 x [batch, rows] and y
+/// [batch, cols] with the same shared packed weights and raw FP16 suh [rows] /
+/// svh [cols]. tmp_in and tmp_out are row-major FP16 scratch buffers sized
+/// batch * rows and batch * cols elements. Each row applies the same block-128
+/// forward transforms as project, uses qmm for the shared-weight multiplication,
+/// and matches a separate project call bitwise. batch 1 delegates to project
+/// (and therefore uses qmv). batch must be 1..=4294967295 and batch * rows and
+/// batch * cols must fit 32-bit element indexing. All buffers must be distinct
+/// and non-overlapping.
+pub fn Kernels.project_batch(k: Kernels, enc: metal.Encoder, m: Matrix, packed: metal.Buffer, suh: metal.Buffer, svh: metal.Buffer, x: metal.Buffer, y: metal.Buffer, tmp_in: metal.Buffer, tmp_out: metal.Buffer, batch: u64)
+    needs { metal.MetalSys } fails { metal.Error } {
+    if m.rows % 128 != 0 || m.cols % 128 != 0 {
+        fail metal.Error { message: "EXL3 project requires 128-aligned rows and cols" }
+    }
+    if batch == 0 || batch > 4294967295u64 {
+        fail metal.Error { message: "EXL3 project batch must be positive and fit 32-bit indexing" }
+    }
+    if batch > 4294967295u64 / m.rows || batch > 4294967295u64 / m.cols {
+        fail metal.Error { message: "EXL3 project exceeds 32-bit indexing" }
+    }
+    if packed.length() < m.packed_bytes()
+        || suh.length() < m.rows * 2 || svh.length() < m.cols * 2
+        || x.length() < batch * m.rows * 4 || y.length() < batch * m.cols * 4
+        || tmp_in.length() < batch * m.rows * 2 || tmp_out.length() < batch * m.cols * 2 {
+        fail metal.Error { message: "EXL3 project buffer too small" }
+    }
+    if batch == 1 {
+        return k.project(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out)?
+    }
+    let in_shape: [u32; 2] = [m.rows.to_u32(), (m.rows / 128).to_u32()]
+    enc.set_pipeline(k.project_in_batch_pipe)?
+    enc.set_buffer(0, x, 0)?
+    enc.set_buffer(1, suh, 0)?
+    enc.set_buffer(2, tmp_in, 0)?
+    enc.set_u32s(3, in_shape)?
+    enc.dispatch(batch * (m.rows / 128), 1, 1, 128, 1, 1)?
+    k.qmm(enc, m, packed, tmp_in, tmp_out, batch)?
+    let out_shape: [u32; 2] = [m.cols.to_u32(), (m.cols / 128).to_u32()]
+    enc.set_pipeline(k.project_out_batch_pipe)?
+    enc.set_buffer(0, tmp_out, 0)?
+    enc.set_buffer(1, svh, 0)?
+    enc.set_buffer(2, y, 0)?
+    enc.set_u32s(3, out_shape)?
+    enc.dispatch(batch * (m.cols / 128), 1, 1, 128, 1, 1)?
 }
