@@ -118,6 +118,80 @@ inline State8 decode_k6(uint lo, uint hi) {
 // For packed integer K=4/5/6 MCG, the eight states are extracted from one
 // contiguous 2..3 uint window per lane and tile instead of two circular
 // window() calls; all other shapes keep the generic path unchanged.
+struct FastWindow {
+    uint offset, i0, i1, i2;
+    bool third;
+};
+
+template<uint K>
+inline FastWindow fast_window(uint c, uint r) {
+    const uint tile_words = 8 * K;
+    uint base = 32 * c + 8 * r;
+    uint start = (base + 1) * K + (base == 0 ? tile_words * 32 : 0) - 16;
+    FastWindow fw;
+    fw.offset = ((8 * r + 1) * K - 16) & 31;
+    fw.i0 = start >> 5;
+    fw.i1 = fw.i0 + 1;
+    if (fw.i1 == tile_words) fw.i1 = 0;
+    fw.i2 = fw.i1 + 1;
+    if (fw.i2 == tile_words) fw.i2 = 0;
+    fw.third = K != 4 && fw.offset + 16 + 7 * K > 64;
+    return fw;
+}
+
+template<uint K>
+inline State8 decode_state(uint lo, uint hi) {
+    if (K == 4) return decode_k4(lo, hi);
+    if (K == 5) return decode_k5(lo, hi);
+    return decode_k6(lo, hi);
+}
+
+struct W8 {
+    float4 lo;
+    float4 hi;
+};
+
+inline W8 mcg_weights(State8 st) {
+    W8 out;
+    out.lo = float4(mcg_lookup(st.a.x), mcg_lookup(st.a.y),
+                    mcg_lookup(st.a.z), mcg_lookup(st.a.w));
+    out.hi = float4(mcg_lookup(st.b.x), mcg_lookup(st.b.y),
+                    mcg_lookup(st.b.z), mcg_lookup(st.b.w));
+    return out;
+}
+
+template<uint K>
+inline W8 fast_weights(device const uint* w, FastWindow fw) {
+    uint p0 = w[fw.i0];
+    uint p1 = w[fw.i1];
+    uint p2 = fw.third ? w[fw.i2] : 0u;
+    uint offset = fw.offset;
+    uint lo = (p0 << offset) | (p1 >> (32 - offset));
+    uint hi = (p1 << offset) | (p2 >> (32 - offset));
+    return mcg_weights(decode_state<K>(lo, hi));
+}
+
+template<uint K>
+inline float2 qmv_fast(device const uint* packed, device const half2* x,
+                       constant Shape& m, uint pair, uint c, uint r, uint lane) {
+    FastWindow fw = fast_window<K>(c, r);
+    uint col_tiles = m.cols / 16;
+    uint rows16 = m.rows / 16;
+    uint t = lane / 4;
+    uint tile = t * col_tiles + pair / 8;
+    device const uint* w = packed + tile * (8 * K);
+    device const half2* xp = x + t * 8 + r;
+    uint stride = 64 * K * col_tiles;
+    float2 acc = 0;
+    for (; t < rows16; t += 8, w += stride, xp += 64) {
+        W8 ww = fast_weights<K>(w, fw);
+        float4 a = float4(half4(xp[0], xp[4]));
+        acc.x += dot(a, ww.lo);
+        acc.y += dot(a, ww.hi);
+    }
+    return acc;
+}
+
 kernel void qmv(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
                 device half* y [[buffer(2)]], constant Shape& m [[buffer(3)]],
                 uint group [[threadgroup_position_in_grid]],
@@ -126,50 +200,23 @@ kernel void qmv(device const uint* packed [[buffer(0)]], device const half2* x [
     uint c = pair & 7;
     uint r = lane & 3;
     uint rate2 = m.rate2;
-    uint end = ((c * 4 + r) * 4 + 2) * rate2;
-    bool fast = m.book == 1 && (rate2 == 8 || rate2 == 10 || rate2 == 12);
-    uint tile_words = 4 * rate2;
-    uint k = rate2 >> 1;
-    uint base = 32 * c + 8 * r;
-    uint start = (base + 1) * k + (base == 0 ? tile_words * 32 : 0) - 16;
-    uint offset = start & 31;
-    uint i0 = start >> 5;
-    uint i1 = i0 + 1;
-    if (i1 == tile_words) i1 = 0;
-    uint i2 = i1 + 1;
-    if (i2 == tile_words) i2 = 0;
-    bool third = offset + 16 + 7 * k > 64;
     float2 acc = 0;
-    for (uint t = lane / 4; t < m.rows / 16; t += 8) {
-        uint tile = t * (m.cols / 16) + pair / 8;
-        device const uint* w = packed + tile * tile_words;
-        float4 a = float4(half4(x[t * 8 + r], x[t * 8 + r + 4]));
-        float4 w0;
-        float4 w1;
-        if (fast) {
-            uint p0 = w[i0];
-            uint p1 = w[i1];
-            uint p2 = third ? w[i2] : 0u;
-            uint lo = (p0 << offset) | (p1 >> (32 - offset));
-            uint hi = (p1 << offset) | (p2 >> (32 - offset));
-            State8 st;
-            if (rate2 == 8) {
-                st = decode_k4(lo, hi);
-            } else if (rate2 == 10) {
-                st = decode_k5(lo, hi);
-            } else {
-                st = decode_k6(lo, hi);
-            }
-            w0 = float4(mcg_lookup(st.a.x), mcg_lookup(st.a.y),
-                        mcg_lookup(st.a.z), mcg_lookup(st.a.w));
-            w1 = float4(mcg_lookup(st.b.x), mcg_lookup(st.b.y),
-                        mcg_lookup(st.b.z), mcg_lookup(st.b.w));
-        } else {
-            w0 = weights(w, end, rate2, m.book);
-            w1 = weights(w, end + 2 * rate2, rate2, m.book);
+    if (m.book == 1 && rate2 == 8) {
+        acc = qmv_fast<4>(packed, x, m, pair, c, r, lane);
+    } else if (m.book == 1 && rate2 == 10) {
+        acc = qmv_fast<5>(packed, x, m, pair, c, r, lane);
+    } else if (m.book == 1 && rate2 == 12) {
+        acc = qmv_fast<6>(packed, x, m, pair, c, r, lane);
+    } else {
+        uint end = ((c * 4 + r) * 4 + 2) * rate2;
+        uint tile_words = 4 * rate2;
+        for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+            uint tile = t * (m.cols / 16) + pair / 8;
+            device const uint* w = packed + tile * tile_words;
+            float4 a = float4(half4(x[t * 8 + r], x[t * 8 + r + 4]));
+            acc.x += dot(a, weights(w, end, rate2, m.book));
+            acc.y += dot(a, weights(w, end + 2 * rate2, rate2, m.book));
         }
-        acc.x += dot(a, w0);
-        acc.y += dot(a, w1);
     }
     acc = simd_sum(acc);
     if (lane == 0) {
@@ -220,6 +267,46 @@ kernel void hadamard_rows(device half* data [[buffer(0)]],
 // Batched y[b] = x[b] W for row-major batches, decoding packed weights on the
 // fly. Reuse each decoded weight across rows, preserving the dot product
 // and reduction order of qmv. Smaller tiles limit register use for short batches.
+template<uint rows_per_group, uint K, bool all_rows>
+inline void qmm_fast(device const uint* packed, device const half2* x,
+                     device half* y, constant QmmShape& m,
+                     uint pair, uint c, uint r, uint lane, uint b0) {
+    FastWindow fw = fast_window<K>(c, r);
+    uint row_pairs = m.rows / 2;
+    uint col_tiles = m.cols / 16;
+    uint rows16 = m.rows / 16;
+    uint t = lane / 4;
+    uint tile = t * col_tiles + pair / 8;
+    device const uint* w = packed + tile * (8 * K);
+    device const half2* xp = x + b0 * row_pairs + t * 8 + r;
+    uint stride = 64 * K * col_tiles;
+    float2 acc[rows_per_group] = {};
+    for (; t < rows16; t += 8, w += stride, xp += 64) {
+        W8 ww = fast_weights<K>(w, fw);
+        #pragma unroll
+        for (uint b = 0; b < rows_per_group; ++b) {
+            if (all_rows || b0 + b < m.batch) {
+                device const half2* xb = xp + b * row_pairs;
+                float4 a = float4(half4(xb[0], xb[4]));
+                acc[b].x += dot(a, ww.lo);
+                acc[b].y += dot(a, ww.hi);
+            }
+        }
+    }
+    uint j = (pair / 8) * 16 + c;
+    #pragma unroll
+    for (uint b = 0; b < rows_per_group; ++b) {
+        if (all_rows || b0 + b < m.batch) {
+            float2 total = simd_sum(acc[b]);
+            if (lane == 0) {
+                uint base = (b0 + b) * m.cols + j;
+                y[base] = half(total.x);
+                y[base + 8] = half(total.y);
+            }
+        }
+    }
+}
+
 template<uint rows_per_group>
 inline void qmm_rows(device const uint* packed, device const half2* x,
                      device half* y, constant QmmShape& m,
@@ -230,35 +317,53 @@ inline void qmm_rows(device const uint* packed, device const half2* x,
     uint pair = cgroup * 4 + simd;
     uint c = pair & 7;
     uint r = lane & 3;
-    uint end = ((c * 4 + r) * 4 + 2) * m.rate2;
     uint b0 = bgroup * rows_per_group;
-    uint row_pairs = m.rows / 2;
-    float2 acc[rows_per_group] = {};
-    for (uint t = lane / 4; t < m.rows / 16; t += 8) {
-        uint tile = t * (m.cols / 16) + pair / 8;
-        device const uint* w = packed + tile * (4 * m.rate2);
-        float4 w0 = weights(w, end, m.rate2, m.book);
-        float4 w1 = weights(w, end + 2 * m.rate2, m.rate2, m.book);
-        uint idx = t * 8 + r;
+    uint rate2 = m.rate2;
+    if (m.book == 1 && rate2 == 8) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<rows_per_group, 4, true>(packed, x, y, m, pair, c, r, lane, b0);
+        else
+            qmm_fast<rows_per_group, 4, false>(packed, x, y, m, pair, c, r, lane, b0);
+    } else if (m.book == 1 && rate2 == 10) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<rows_per_group, 5, true>(packed, x, y, m, pair, c, r, lane, b0);
+        else
+            qmm_fast<rows_per_group, 5, false>(packed, x, y, m, pair, c, r, lane, b0);
+    } else if (m.book == 1 && rate2 == 12) {
+        if (b0 + rows_per_group <= m.batch)
+            qmm_fast<rows_per_group, 6, true>(packed, x, y, m, pair, c, r, lane, b0);
+        else
+            qmm_fast<rows_per_group, 6, false>(packed, x, y, m, pair, c, r, lane, b0);
+    } else {
+        uint end = ((c * 4 + r) * 4 + 2) * rate2;
+        uint row_pairs = m.rows / 2;
+        float2 acc[rows_per_group] = {};
+        for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+            uint tile = t * (m.cols / 16) + pair / 8;
+            device const uint* w = packed + tile * (4 * rate2);
+            float4 w0 = weights(w, end, rate2, m.book);
+            float4 w1 = weights(w, end + 2 * rate2, rate2, m.book);
+            uint idx = t * 8 + r;
+            #pragma unroll
+            for (uint b = 0; b < rows_per_group; ++b) {
+                if (b0 + b < m.batch) {
+                    uint ix = (b0 + b) * row_pairs + idx;
+                    float4 a = float4(half4(x[ix], x[ix + 4]));
+                    acc[b].x += dot(a, w0);
+                    acc[b].y += dot(a, w1);
+                }
+            }
+        }
+        uint j = (pair / 8) * 16 + c;
         #pragma unroll
         for (uint b = 0; b < rows_per_group; ++b) {
             if (b0 + b < m.batch) {
-                uint ix = (b0 + b) * row_pairs + idx;
-                float4 a = float4(half4(x[ix], x[ix + 4]));
-                acc[b].x += dot(a, w0);
-                acc[b].y += dot(a, w1);
-            }
-        }
-    }
-    uint j = (pair / 8) * 16 + c;
-    #pragma unroll
-    for (uint b = 0; b < rows_per_group; ++b) {
-        if (b0 + b < m.batch) {
-            float2 total = simd_sum(acc[b]);
-            if (lane == 0) {
-                uint base = (b0 + b) * m.cols + j;
-                y[base] = half(total.x);
-                y[base + 8] = half(total.y);
+                float2 total = simd_sum(acc[b]);
+                if (lane == 0) {
+                    uint base = (b0 + b) * m.cols + j;
+                    y[base] = half(total.x);
+                    y[base + 8] = half(total.y);
+                }
             }
         }
     }

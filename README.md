@@ -30,7 +30,8 @@ of 16. `rate2` is **twice** the bits per weight: 2, 4, …, 16 for `.Default`,
   row-major FP16 `X [batch, rows]` and `Y [batch, cols]`, decoding the same
   packed tiles on the fly without dense materialization. `batch` is any
   positive value. A threadgroup shares decoded weights across up to 16 rows,
-  with dedicated 4- and 8-row kernels for smaller batches and guarded tails;
+  with dedicated 4- and 8-row kernels for smaller batches and guarded tails.
+  MCG at 4, 5 and 6 bits shares the specialized decoder with `qmv`;
   `batch * rows` and `batch * cols` must fit 32-bit indexing.
 - `kernels.scale(enc, data, scales, vectors, width)?` scales a row-major FP16
   `data [vectors, width]` in place by FP32 `scales [width]`, computing in FP32
