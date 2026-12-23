@@ -382,19 +382,21 @@ pub fn Kernels.project_batch(k: Kernels, enc: metal.Encoder, m: Matrix, packed: 
     if batch == 1 {
         return k.project(enc, m, packed, suh, svh, x, y, tmp_in, tmp_out)?
     }
-    let in_shape: [u32; 2] = [m.rows.to_u32(), (m.rows / 128).to_u32()]
+    let in_blocks = batch * (m.rows / 128)
+    let in_shape: [u32; 3] = [m.rows.to_u32(), (m.rows / 128).to_u32(), batch.to_u32()]
     enc.set_pipeline(k.project_in_batch_pipe)?
     enc.set_buffer(0, x, 0)?
     enc.set_buffer(1, suh, 0)?
     enc.set_buffer(2, tmp_in, 0)?
     enc.set_u32s(3, in_shape)?
-    enc.dispatch(batch * (m.rows / 128), 1, 1, 128, 1, 1)?
+    enc.dispatch((in_blocks + 3) / 4, 1, 1, 128, 1, 1)?
     k.qmm(enc, m, packed, tmp_in, tmp_out, batch)?
-    let out_shape: [u32; 2] = [m.cols.to_u32(), (m.cols / 128).to_u32()]
+    let out_blocks = batch * (m.cols / 128)
+    let out_shape: [u32; 3] = [m.cols.to_u32(), (m.cols / 128).to_u32(), batch.to_u32()]
     enc.set_pipeline(k.project_out_batch_pipe)?
     enc.set_buffer(0, tmp_out, 0)?
     enc.set_buffer(1, svh, 0)?
     enc.set_buffer(2, y, 0)?
     enc.set_u32s(3, out_shape)?
-    enc.dispatch(batch * (m.cols / 128), 1, 1, 128, 1, 1)?
+    enc.dispatch((out_blocks + 3) / 4, 1, 1, 128, 1, 1)?
 }

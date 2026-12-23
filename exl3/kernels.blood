@@ -8,7 +8,7 @@ struct Shape { uint rows, cols, rate2, book; };
 struct ScaleShape { uint width, total; };
 struct HadShape { uint n, tg; };
 struct QmmShape { uint rows, cols, rate2, book, batch; };
-struct ProjectShape { uint width, blocks; };
+struct ProjectShape { uint width, blocks, batch; };
 
 // Adjacent symbols occupy rate2 bits together, even for fractional rates.
 // One writer per little-endian uint. The earliest stream bit is bit 31.
@@ -628,25 +628,128 @@ kernel void project_out(device const half* tmp [[buffer(0)]],
     y[col] = float(scaled);
 }
 
-// Batched variants of the block-128 input/output projections. Threadgroup gid
-// covers row gid / blocks and block gid % blocks, using the same arithmetic as
-// project_in/project_out so each row matches an unbatched projection bitwise.
+// Warp-level block-128 FWHT matching fwht128_rounded bit for bit.  Lane l
+// owns indices l, l+32, l+64 and l+96 so each global load/store is a coalesced
+// 32-lane transaction.  Strides 1,2,4,8,16 exchange with simd_shuffle_xor
+// (lane masks 1,2,4,8,16); strides 32 and 64 stay in registers; the FP16
+// boundary after stride 8 is applied to all four elements.
+inline float4 fwht128_warp(float4 v, uint lane) {
+    // stride 1: lane bit 0
+    {
+        float px = simd_shuffle_xor(v.x, ushort(1));
+        float py = simd_shuffle_xor(v.y, ushort(1));
+        float pz = simd_shuffle_xor(v.z, ushort(1));
+        float pw = simd_shuffle_xor(v.w, ushort(1));
+        if ((lane & 1u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 2: lane bit 1
+    {
+        float px = simd_shuffle_xor(v.x, ushort(2));
+        float py = simd_shuffle_xor(v.y, ushort(2));
+        float pz = simd_shuffle_xor(v.z, ushort(2));
+        float pw = simd_shuffle_xor(v.w, ushort(2));
+        if ((lane & 2u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 4: lane bit 2
+    {
+        float px = simd_shuffle_xor(v.x, ushort(4));
+        float py = simd_shuffle_xor(v.y, ushort(4));
+        float pz = simd_shuffle_xor(v.z, ushort(4));
+        float pw = simd_shuffle_xor(v.w, ushort(4));
+        if ((lane & 4u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 8: lane bit 3
+    {
+        float px = simd_shuffle_xor(v.x, ushort(8));
+        float py = simd_shuffle_xor(v.y, ushort(8));
+        float pz = simd_shuffle_xor(v.z, ushort(8));
+        float pw = simd_shuffle_xor(v.w, ushort(8));
+        if ((lane & 8u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // FP16 boundary after the radix-16 part.
+    v.x = float(half(v.x));
+    v.y = float(half(v.y));
+    v.z = float(half(v.z));
+    v.w = float(half(v.w));
+    // stride 16: lane bit 4
+    {
+        float px = simd_shuffle_xor(v.x, ushort(16));
+        float py = simd_shuffle_xor(v.y, ushort(16));
+        float pz = simd_shuffle_xor(v.z, ushort(16));
+        float pw = simd_shuffle_xor(v.w, ushort(16));
+        if ((lane & 16u) == 0u) {
+            v.x = v.x + px; v.y = v.y + py; v.z = v.z + pz; v.w = v.w + pw;
+        } else {
+            v.x = px - v.x; v.y = py - v.y; v.z = pz - v.z; v.w = pw - v.w;
+        }
+    }
+    // stride 32: register pair (components 0/1 and 2/3)
+    {
+        float a = v.x, b = v.y;
+        v.x = a + b;
+        v.y = a - b;
+        a = v.z; b = v.w;
+        v.z = a + b;
+        v.w = a - b;
+    }
+    // stride 64: register pair (components 0/2 and 1/3)
+    {
+        float a = v.x, b = v.z;
+        v.x = a + b;
+        v.z = a - b;
+        a = v.y; b = v.w;
+        v.y = a + b;
+        v.w = a - b;
+    }
+    return v;
+}
+
+// Batched variants of the block-128 input/output projections. One SIMD group
+// processes one 128-element block; a 128-thread threadgroup handles four
+// blocks (warp = tid/32) with no threadgroup memory or barriers. Each row and
+// block uses the exact arithmetic of project_in/project_out, so batched output
+// is bitwise identical to separate single-row projections.
 kernel void project_in_batch(device const float* x [[buffer(0)]],
                              device const half* suh [[buffer(1)]],
                              device half* tmp [[buffer(2)]],
                              constant ProjectShape& m [[buffer(3)]],
                              uint tid [[thread_index_in_threadgroup]],
                              uint gid [[threadgroup_position_in_grid]]) {
-    threadgroup float work[128];
-    uint block = gid % m.blocks;
-    uint local = block * 128u + tid;
-    uint col = (gid / m.blocks) * m.width + local;
-    half scaled = half(x[col]) * suh[local];
-    work[tid] = float(scaled);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    fwht128_rounded(work, tid);
-    half rounded = half(work[tid]);
-    tmp[col] = half(float(rounded) * 0.08838834764831845f);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint block_id = gid * 4u + warp;
+    uint total = m.batch * m.blocks;
+    if (block_id >= total) return;
+    uint row = block_id / m.blocks;
+    uint block = block_id - row * m.blocks;
+    uint local = block * 128u + lane;
+    uint col = row * m.width + local;
+    float4 v;
+    v.x = float(half(x[col]) * suh[local]);
+    v.y = float(half(x[col + 32u]) * suh[local + 32u]);
+    v.z = float(half(x[col + 64u]) * suh[local + 64u]);
+    v.w = float(half(x[col + 96u]) * suh[local + 96u]);
+    v = fwht128_warp(v, lane);
+    tmp[col] = half(float(half(v.x)) * 0.08838834764831845f);
+    tmp[col + 32u] = half(float(half(v.y)) * 0.08838834764831845f);
+    tmp[col + 64u] = half(float(half(v.z)) * 0.08838834764831845f);
+    tmp[col + 96u] = half(float(half(v.w)) * 0.08838834764831845f);
 }
 
 kernel void project_out_batch(device const half* tmp [[buffer(0)]],
@@ -655,16 +758,28 @@ kernel void project_out_batch(device const half* tmp [[buffer(0)]],
                               constant ProjectShape& m [[buffer(3)]],
                               uint tid [[thread_index_in_threadgroup]],
                               uint gid [[threadgroup_position_in_grid]]) {
-    threadgroup float work[128];
-    uint block = gid % m.blocks;
-    uint local = block * 128u + tid;
-    uint col = (gid / m.blocks) * m.width + local;
-    work[tid] = float(tmp[col]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    fwht128_rounded(work, tid);
-    half rounded = half(work[tid]);
-    half rotated = half(float(rounded) * 0.08838834764831845f);
-    half scaled = rotated * svh[local];
-    y[col] = float(scaled);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint block_id = gid * 4u + warp;
+    uint total = m.batch * m.blocks;
+    if (block_id >= total) return;
+    uint row = block_id / m.blocks;
+    uint block = block_id - row * m.blocks;
+    uint local = block * 128u + lane;
+    uint col = row * m.width + local;
+    float4 v;
+    v.x = float(tmp[col]);
+    v.y = float(tmp[col + 32u]);
+    v.z = float(tmp[col + 64u]);
+    v.w = float(tmp[col + 96u]);
+    v = fwht128_warp(v, lane);
+    half r0 = half(v.x);
+    half r1 = half(v.y);
+    half r2 = half(v.z);
+    half r3 = half(v.w);
+    y[col] = float(half(float(r0) * 0.08838834764831845f) * svh[local]);
+    y[col + 32u] = float(half(float(r1) * 0.08838834764831845f) * svh[local + 32u]);
+    y[col + 64u] = float(half(float(r2) * 0.08838834764831845f) * svh[local + 64u]);
+    y[col + 96u] = float(half(float(r3) * 0.08838834764831845f) * svh[local + 96u]);
 }
 """

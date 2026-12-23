@@ -40,7 +40,7 @@ of 16. `rate2` is **twice** the bits per weight: 2, 4, …, 16 for `.Default`,
   order bit for bit); partial batches and narrow matrices keep the general
   path. `batch * rows` and `batch * cols` must fit 32-bit indexing.
 - **Optional MPP/TensorOps path (Apple M5, macOS 26.3+)**:
-  `Mpp.new(dev)` compiles 16 Metal 4 `mpp::tensor_ops::matmul2d`
+  `Mpp.new(dev)` compiles 36 Metal 4 `mpp::tensor_ops::matmul2d`
   kernels (`half × half → float`) and returns `Option<Mpp>`. It returns
   `.None` on other GPUs or when MetalPerformancePrimitives is unavailable;
   `Kernels.new` itself never requires MPP and keeps working on every Metal
@@ -62,6 +62,26 @@ of 16. `rate2` is **twice** the bits per weight: 2, 4, …, 16 for `.Default`,
   verification stays on the baseline path. Typical decode is exact in
   synthetic parity tests, while real-model logits differ by ~0.5 % maximum
   relative error (top-1/top-5 normally unchanged).
+  **Wide prefill batches (17..=128)** use `Mpp.qmm_wide(enc, m, packed, x, y,
+  batch)`, `Mpp.qmm_wide_splits(..., splits)`, `Mpp.project_batch_wide(kernels,
+  enc, m, packed, suh, svh, x, y, tmp_in, tmp_out, batch)` and
+  `Mpp.project_batch_wide_splits(..., splits)`. Batches <= 16 delegate to the
+  existing MPP path. For larger batches, R = 1/2/4 SIMD groups each own one
+  32-row `matmul2d` block (BM=32, BN=32, BK=16) and all R×32 threads decode one
+  shared 16×32 EXL3 weight tile per K step, so a decoded tile is reused across
+  64 or 128 rows (the Rust `ROW_GROUP=4` pattern). Optional within-threadgroup
+  split-K (splits 4/8 for batch 17..32, 4 for 33..64, 1/2 for 65..128) sums
+  partial accumulators through threadgroup memory. `rows` must be a multiple
+  of 128 and `cols` a multiple of 32 for `qmm_wide*` (128 for project);
+  `x`/`tmp_in` must hold padded rows (32 for batch <=32, 64 for <=64, 128 for
+  <=128), and only rows `< batch` are written. The default wide wrappers
+  choose splits 8 for batch <=32 with cols <=512 (4 otherwise), 4 for batch
+  33..64, and 2 for batch 65..128 with cols <=512 (1 otherwise). Batch
+  prologue/epilogue Hadamard kernels now execute the same block-128 FWHT in
+  one SIMD group per block using `simd_shuffle_xor` (no threadgroup memory or
+  barriers) while preserving the exact FP32 butterfly and FP16 boundary order;
+  `project_batch` therefore stays bitwise identical to separate `project`
+  calls.
 - `kernels.scale(enc, data, scales, vectors, width)?` scales a row-major FP16
   `data [vectors, width]` in place by FP32 `scales [width]`, computing in FP32
   and rounding to FP16. `vectors` and `width` are arbitrary positive values
@@ -131,7 +151,10 @@ conditional: they skip themselves when `Mpp.new(dev)` returns `.None`, so
 MPP requires an Apple M5 family GPU and macOS 26.3 or newer. Batched projection is checked
 bitwise against separate projections for batches 1, 2, 4, 7, 8, 9, 16 and 17,
 and a coalesced wide `qmm` / K7 parity test checks batches 2, 3, 4, 8 and 16
-bit for bit against the scalar-order kernel. Invalid shape, buffer, batch and
+bit for bit against the scalar-order kernel. Wide MPP tests check K4..K7
+batches 32/64/128 against the baseline scalar path, partial batches 17/33/65
+with sentinel rows beyond the batch left untouched, and validation of wide
+shapes, padding buffers and split combinations. Invalid shape, buffer, batch and
 indexing-overflow cases are rejected. The benchmark
 compares against a scalar Metal K4 Mul1 control on synthetic data, with three
 warmups and 15 interleaved samples per variant. It measures one operation; it
