@@ -1099,7 +1099,7 @@ const QMM_PARITY_ROWS: u64 = 32
 const QMM_PARITY_COLS: u64 = 32
 const QMM_PARITY_MAX_BATCH: u64 = 17
 
-test "fast MCG qmm matches prior qmv bit-for-bit across K4/5/6 and batches" {
+test "fast MCG qmm matches prior qmv bit-for-bit across K4/5/6/7 and batches" {
     provide { metal.MetalSys } {
         let dev = metal.Device.system_default()?
         defer dev.close()
@@ -1114,7 +1114,7 @@ test "fast MCG qmm matches prior qmv bit-for-bit across K4/5/6 and batches" {
         let prior = dev.new_pipeline(f)?
         defer prior.close()
 
-        let packed = dev.new_buffer(768)?
+        let packed = dev.new_buffer(1024)?
         defer packed.close()
         let xb = dev.new_buffer(QMM_PARITY_MAX_BATCH * QMM_PARITY_ROWS * 2)?
         defer xb.close()
@@ -1122,8 +1122,8 @@ test "fast MCG qmm matches prior qmv bit-for-bit across K4/5/6 and batches" {
         defer yb.close()
         let yall = dev.new_buffer(QMM_PARITY_MAX_BATCH * QMM_PARITY_COLS * 2)?
         defer yall.close()
-        let packed_words: [u16; 384] = [0; 384]
-        for i in 0..384u64 {
+        let packed_words: [u16; 512] = [0; 512]
+        for i in 0..512u64 {
             packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
         }
         let xin: [u16; 544] = [0; 544]
@@ -1134,7 +1134,7 @@ test "fast MCG qmm matches prior qmv bit-for-bit across K4/5/6 and batches" {
         packed.write_u16(0, packed_words)?
         xb.write_u16(0, xin)?
 
-        let rates: [u64; 3] = [8, 10, 12]
+        let rates: [u64; 4] = [8, 10, 12, 14]
         let batches: [u64; 8] = [2, 3, 4, 7, 8, 9, 16, 17]
         for rate2 in rates {
             let m = Matrix.new(QMM_PARITY_ROWS, QMM_PARITY_COLS, rate2, .Mcg)?
@@ -1162,6 +1162,75 @@ test "fast MCG qmm matches prior qmv bit-for-bit across K4/5/6 and batches" {
                 yall.read_u16(0, mut want)?
                 for i in 0..(batch * QMM_PARITY_COLS) {
                     assert got[i] == want[i]
+                }
+            }
+        }
+        ()
+    }
+}
+
+test "coalesced wide qmm and K7 parity match prior qmv bit-for-bit" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let lib = dev.new_library(PRIOR_QMV_MSL)?
+        defer lib.close()
+        let f = lib.new_function("qmv_prior")?
+        defer f.close()
+        let prior = dev.new_pipeline(f)?
+        defer prior.close()
+        let packed = dev.new_buffer(28672)?
+        defer packed.close()
+        let xb = dev.new_buffer(16 * 32 * 2)?
+        defer xb.close()
+        let yb = dev.new_buffer(16 * 1024 * 2)?
+        defer yb.close()
+        let yall = dev.new_buffer(16 * 1024 * 2)?
+        defer yall.close()
+        let packed_words: [u16; 14336] = [0; 14336]
+        for i in 0..14336u64 {
+            packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+        }
+        let xin: [u16; 512] = [0; 512]
+        for i in 0..512u64 {
+            let units = (((i * 7 + 3) % 13).to_i64() - 6) * 1048576i64
+            xin[i] = rounded(units)
+        }
+        packed.write_u16(0, packed_words)?
+        xb.write_u16(0, xin)?
+        let batches: [u64; 5] = [2, 3, 4, 8, 16]
+        for rate2 in [10u64, 14u64] {
+            let m = Matrix.new(32, 1024, rate2, .Mcg)?
+            for batch in batches {
+                let cb = q.new_command_buffer()?
+                let enc = cb.compute_encoder()?
+                k.qmm(enc, m, packed, xb, yb, batch)?
+                for b in 0..batch {
+                    let shape: [u32; 4] = [32u32, 1024u32, rate2.to_u32(), 1u32]
+                    enc.set_pipeline(prior)?
+                    enc.set_buffer(0, packed, 0)?
+                    enc.set_buffer(1, xb, b * 32 * 2)?
+                    enc.set_buffer(2, yall, b * 1024 * 2)?
+                    enc.set_u32s(3, shape)?
+                    enc.dispatch(128, 1, 1, 128, 1, 1)?
+                }
+                enc.end()?
+                cb.commit()?
+                cb.wait()?
+                enc.close()
+                cb.close()
+                let got: [u16; 1024] = [0; 1024]
+                let want: [u16; 1024] = [0; 1024]
+                for b in 0..batch {
+                    yb.read_u16(b * 1024, mut got)?
+                    yall.read_u16(b * 1024, mut want)?
+                    for c in 0..1024u64 {
+                        assert got[c] == want[c]
+                    }
                 }
             }
         }

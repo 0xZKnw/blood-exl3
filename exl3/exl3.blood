@@ -47,11 +47,16 @@ pub struct Kernels {
     pack_pipe: metal.Pipeline,
     decode_pipe: metal.Pipeline,
     qmv_pipe: metal.Pipeline,
+    qmv_coal16_pipe: metal.Pipeline,
     scale_pipe: metal.Pipeline,
     hadamard_pipe: metal.Pipeline,
     qmm_pipe: metal.Pipeline,
     qmm4_pipe: metal.Pipeline,
     qmm8_pipe: metal.Pipeline,
+    qmm4p2_pipe: metal.Pipeline,
+    qmm4c_pipe: metal.Pipeline,
+    qmm8c_pipe: metal.Pipeline,
+    qmm16c_pipe: metal.Pipeline,
     project_in_pipe: metal.Pipeline,
     project_out_pipe: metal.Pipeline,
     project_in_batch_pipe: metal.Pipeline,
@@ -69,6 +74,17 @@ priv fn pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipe
     p
 }
 
+priv fn pipeline_wide(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256 || p.thread_execution_width() != 32 {
+        p.close()
+        fail metal.Error { message: "EXL3 requires 32-lane SIMD and 256 threads per group" }
+    }
+    p
+}
+
 pub fn Kernels.new(dev: metal.Device) -> Kernels needs { metal.MetalSys } fails { metal.Error } {
     let opts = metal.CompileOptions.new()
     defer opts.close()
@@ -81,6 +97,8 @@ pub fn Kernels.new(dev: metal.Device) -> Kernels needs { metal.MetalSys } fails 
     errdefer decode_pipe.close()
     let qmv_pipe = pipeline(dev, lib, "qmv")?
     errdefer qmv_pipe.close()
+    let qmv_coal16_pipe = pipeline_wide(dev, lib, "qmv_coal16")?
+    errdefer qmv_coal16_pipe.close()
     let scale_pipe = pipeline(dev, lib, "scale_columns")?
     errdefer scale_pipe.close()
     let hadamard_pipe = pipeline(dev, lib, "hadamard_rows")?
@@ -91,6 +109,14 @@ pub fn Kernels.new(dev: metal.Device) -> Kernels needs { metal.MetalSys } fails 
     errdefer qmm4_pipe.close()
     let qmm8_pipe = pipeline(dev, lib, "qmm8")?
     errdefer qmm8_pipe.close()
+    let qmm4p2_pipe = pipeline(dev, lib, "qmm4p2")?
+    errdefer qmm4p2_pipe.close()
+    let qmm4c_pipe = pipeline_wide(dev, lib, "qmm4c")?
+    errdefer qmm4c_pipe.close()
+    let qmm8c_pipe = pipeline_wide(dev, lib, "qmm8c")?
+    errdefer qmm8c_pipe.close()
+    let qmm16c_pipe = pipeline_wide(dev, lib, "qmm16c")?
+    errdefer qmm16c_pipe.close()
     let project_in_pipe = pipeline(dev, lib, "project_in")?
     errdefer project_in_pipe.close()
     let project_out_pipe = pipeline(dev, lib, "project_out")?
@@ -99,8 +125,11 @@ pub fn Kernels.new(dev: metal.Device) -> Kernels needs { metal.MetalSys } fails 
     errdefer project_in_batch_pipe.close()
     let project_out_batch_pipe = pipeline(dev, lib, "project_out_batch")?
     errdefer project_out_batch_pipe.close()
-    Kernels { pack_pipe, decode_pipe, qmv_pipe, scale_pipe, hadamard_pipe,
-              qmm_pipe, qmm4_pipe, qmm8_pipe, project_in_pipe, project_out_pipe,
+    Kernels { pack_pipe, decode_pipe, qmv_pipe, qmv_coal16_pipe,
+              scale_pipe, hadamard_pipe, qmm_pipe, qmm4_pipe, qmm8_pipe,
+              qmm4p2_pipe,
+              qmm4c_pipe, qmm8c_pipe, qmm16c_pipe,
+              project_in_pipe, project_out_pipe,
               project_in_batch_pipe, project_out_batch_pipe }
 }
 
@@ -112,9 +141,14 @@ pub fn Kernels.close(move k: Kernels) needs { metal.MetalSys } {
     k.qmm_pipe.close()
     k.qmm4_pipe.close()
     k.qmm8_pipe.close()
+    k.qmm4p2_pipe.close()
+    k.qmm4c_pipe.close()
+    k.qmm8c_pipe.close()
+    k.qmm16c_pipe.close()
     k.hadamard_pipe.close()
     k.scale_pipe.close()
     k.qmv_pipe.close()
+    k.qmv_coal16_pipe.close()
     k.decode_pipe.close()
     k.pack_pipe.close()
 }
@@ -153,12 +187,17 @@ pub fn Kernels.qmv(k: Kernels, enc: metal.Encoder, m: Matrix, packed: metal.Buff
     if packed.length() < m.packed_bytes() || x.length() < m.rows * 2 || y.length() < m.cols * 2 {
         fail metal.Error { message: "EXL3 qmv buffer too small" }
     }
-    enc.set_pipeline(k.qmv_pipe)?
+    let fast = m.book == 1 && (m.rate2 == 8 || m.rate2 == 10 || m.rate2 == 12 || m.rate2 == 14)
+    enc.set_pipeline(if fast { k.qmv_coal16_pipe } else { k.qmv_pipe })?
     enc.set_buffer(0, packed, 0)?
     enc.set_buffer(1, x, 0)?
     enc.set_buffer(2, y, 0)?
     enc.set_u32s(3, m.params())?
-    enc.dispatch(m.cols / 8, 1, 1, 128, 1, 1)?
+    if fast {
+        enc.dispatch(m.cols / 16, 1, 1, 256, 1, 1)?
+    } else {
+        enc.dispatch(m.cols / 8, 1, 1, 128, 1, 1)?
+    }
 }
 
 /// In-place channel scaling of `vectors` contiguous FP16 rows, each `width`
@@ -228,13 +267,42 @@ pub fn Kernels.qmm(k: Kernels, enc: metal.Encoder, m: Matrix, packed: metal.Buff
     if batch > 4294967295u64 / m.rows || batch > 4294967295u64 / m.cols {
         fail metal.Error { message: "EXL3 qmm exceeds 32-bit indexing" }
     }
+    if packed.length() < m.packed_bytes() || x.length() < batch * m.rows * 2 || y.length() < batch * m.cols * 2 {
+        fail metal.Error { message: "EXL3 qmm buffer too small" }
+    }
+    let fast = m.book == 1 && (m.rate2 == 8 || m.rate2 == 10 || m.rate2 == 12 || m.rate2 == 14)
+    let wide = fast && m.cols >= 1024
+    let use_coal = wide && (batch == 2 || batch == 4 || batch == 8 || batch == 16
+        || (batch > 16 && batch % 16 == 0))
+    if use_coal {
+        let per_group = if batch <= 4 { 4u64 } else if batch <= 8 { 8u64 } else { 16u64 }
+        let cgroups = m.cols / 16
+        let bgroups = (batch + per_group - 1) / per_group
+        if bgroups > 4294967295u64 / cgroups {
+            fail metal.Error { message: "EXL3 qmm dispatch exceeds 32-bit indexing" }
+        }
+        enc.set_pipeline(if per_group == 4 { k.qmm4c_pipe } else if per_group == 8 { k.qmm8c_pipe } else { k.qmm16c_pipe })?
+        enc.set_buffer(0, packed, 0)?
+        enc.set_buffer(1, x, 0)?
+        enc.set_buffer(2, y, 0)?
+        enc.set_u32s(3, qmm_params(m, batch.to_u32()))?
+        enc.dispatch(bgroups * cgroups, 1, 1, 256, 1, 1)?
+        return
+    }
+    if wide && batch == 3 {
+        let cgroups = m.cols / 16
+        enc.set_pipeline(k.qmm4p2_pipe)?
+        enc.set_buffer(0, packed, 0)?
+        enc.set_buffer(1, x, 0)?
+        enc.set_buffer(2, y, 0)?
+        enc.set_u32s(3, qmm_params(m, batch.to_u32()))?
+        enc.dispatch(cgroups, 1, 1, 128, 1, 1)?
+        return
+    }
     let cgroups = m.cols / 8
     let bgroups = (batch + 15) / 16
     if bgroups > 4294967295u64 / cgroups {
         fail metal.Error { message: "EXL3 qmm dispatch exceeds 32-bit indexing" }
-    }
-    if packed.length() < m.packed_bytes() || x.length() < batch * m.rows * 2 || y.length() < batch * m.cols * 2 {
-        fail metal.Error { message: "EXL3 qmm buffer too small" }
     }
     // Both small variants cover the entire batch in one group of rows.
     if batch <= 4 {
