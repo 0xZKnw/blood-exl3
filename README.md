@@ -23,11 +23,14 @@ of 16. `rate2` is **twice** the bits per weight: 2, 4, …, 16 for `.Default`,
   the packed allocation size.
 - `kernels.qmv(enc, matrix, packed, x, y)?` computes `x W` directly from
   packed tiles with FP16 vectors and FP32 accumulation. No dense scratch.
+  At 4, 5 and 6 bits per weight, the MCG kernel extracts eight states from
+  two or three 32-bit words. Other formats use the generic circular decoder.
   Floating point reduction order can differ from other implementations.
 - `kernels.qmm(enc, matrix, packed, x, y, batch)?` computes `Y = X W` for
   row-major FP16 `X [batch, rows]` and `Y [batch, cols]`, decoding the same
   packed tiles on the fly without dense materialization. `batch` is any
-  positive value (including odd sizes and non-multiples of the internal tile);
+  positive value. A threadgroup shares decoded weights across up to 16 rows,
+  with dedicated 4- and 8-row kernels for smaller batches and guarded tails;
   `batch * rows` and `batch * cols` must fit 32-bit indexing.
 - `kernels.scale(enc, data, scales, vectors, width)?` scales a row-major FP16
   `data [vectors, width]` in place by FP32 `scales [width]`, computing in FP32
@@ -90,7 +93,7 @@ responsible for matching its quantization convention to the order above.
 Tests compare all 27 supported combinations to a CPU reference, including
 batched `qmm` with an odd batch size, plus deterministic scale and Hadamard
 cases against independent CPU references. Batched projection is checked
-bitwise against separate projections for batches 1, 2, 4 and 7, with invalid
+bitwise against separate projections for batches 1, 2, 4, 7, 8, 9, 16 and 17, with invalid
 shape, buffer, batch and indexing-overflow cases rejected. The benchmark
 compares against a scalar Metal K4 Mul1 control on synthetic data, with three
 warmups and 15 interleaved samples per variant. It measures one operation; it

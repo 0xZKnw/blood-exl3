@@ -790,9 +790,9 @@ test "real Trellis MCG projection matches independent CPU oracle including block
 const PB_ROWS: u64 = 256
 const PB_COLS: u64 = 384
 const PB_WORDS: u64 = 30720
-const PB_MAX_BATCH: u64 = 7
+const PB_MAX_BATCH: u64 = 17
 
-test "batched projection matches separate projections bitwise for batches 1, 2, 4 and 7" {
+test "batched projection matches separate projections bitwise across full and partial tiles" {
     provide { metal.MetalSys } {
         let dev = metal.Device.system_default()?
         defer dev.close()
@@ -816,7 +816,7 @@ test "batched projection matches separate projections bitwise for batches 1, 2, 
             let vja = (i * 5 + 11) % 17
             svh_bits[i] = rounded((vja.to_i64() - 8) * 1048576i64)
         }
-        let xin: [f32; 1792] = [0.0; 1792]
+        let xin: [f32; 4352] = [0.0; 4352]
         for b in 0..PB_MAX_BATCH {
             for r in 0..PB_ROWS {
                 let base = ((b * 13 + r * 7) % 37).to_f32() - 18.0f32
@@ -851,9 +851,8 @@ test "batched projection matches separate projections bitwise for batches 1, 2, 
         svh.write_u16(0, svh_bits)?
         xbuf.write_f32(0, xin)?
 
-        let batches: [u64; 4] = [1, 2, 4, 7]
-        for bi in 0..4u64 {
-            let batch = batches[bi]
+        let batches: [u64; 8] = [1, 2, 4, 7, 8, 9, 16, 17]
+        for batch in batches {
             let cb = q.new_command_buffer()?
             let enc = cb.compute_encoder()?
             k.project_batch(enc, m, packed, suh, svh, xbuf, ybuf, tmp_in, tmp_out, batch)?
@@ -862,7 +861,7 @@ test "batched projection matches separate projections bitwise for batches 1, 2, 
             cb.wait()?
             enc.close()
             cb.close()
-            let got_batch: [f32; 2688] = [0.0; 2688]
+            let got_batch: [f32; 6528] = [0.0; 6528]
             ybuf.read_f32(0, mut got_batch)?
             for b in 0..batch {
                 let row: [f32; 256] = [0.0; 256]
@@ -952,6 +951,146 @@ test "batched projection validates batch, buffers, alignment and 32-bit indexing
         enc.end()?
         cb.commit()?
         cb.wait()?
+        ()
+    }
+}
+
+// Frozen pre-optimization EXL3 QMV kernel used only by the parity test. It
+// mirrors the original generic path exactly so the specialized paths can be
+// checked bit-for-bit without compiling an extra production pipeline.
+const PRIOR_QMV_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Shape { uint rows, cols, rate2, book; };
+inline uint window(device const uint* tile, uint rate, uint end) {
+    uint i = (end - 1) >> 5;
+    uint prev = i == 0 ? 4 * rate - 1 : i - 1;
+    return uint(((ulong(tile[prev]) << 32) | tile[i]) >> ((0u - end) & 31));
+}
+inline half lookup(ushort s, uint book) {
+    if (book == 2) {
+        uint v = uint(s) * 0x83dcd12du;
+        uint sums = (v & 0x00ff00ffu) + ((v >> 8) & 0x00ff00ffu);
+        half h = half(1024 + (sums & 65535) + (sums >> 16));
+        return fma(h, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+    }
+    uint v = book == 0 ? uint(s) * 89226354u + 64248484u : uint(s) * 0xcbac1fedu;
+    half2 pair = as_type<half2>((v & 0x8fff8fffu) ^ 0x3b603b60u);
+    return pair.x + pair.y;
+}
+inline float4 weights(device const uint* tile, uint end, uint rate, uint book) {
+    uint lo = window(tile, rate, end);
+    uint hi = rate <= 10 ? lo >> rate : window(tile, rate, end - rate);
+    uint odd = (rate + 1) / 2;
+    return float4(lookup(ushort(hi >> odd), book), lookup(ushort(hi), book),
+                  lookup(ushort(lo >> odd), book), lookup(ushort(lo), book));
+}
+kernel void qmv_prior(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                      device half* y [[buffer(2)]], constant Shape& m [[buffer(3)]],
+                      uint group [[threadgroup_position_in_grid]],
+                      uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint pair = group * 4 + simd;
+    uint c = pair & 7;
+    uint r = lane & 3;
+    uint end = ((c * 4 + r) * 4 + 2) * m.rate2;
+    float2 acc = 0;
+    for (uint t = lane / 4; t < m.rows / 16; t += 8) {
+        uint tile = t * (m.cols / 16) + pair / 8;
+        device const uint* w = packed + tile * (4 * m.rate2);
+        float4 a = float4(half4(x[t * 8 + r], x[t * 8 + r + 4]));
+        acc.x += dot(a, weights(w, end, m.rate2, m.book));
+        acc.y += dot(a, weights(w, end + 2 * m.rate2, m.rate2, m.book));
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        uint j = (pair / 8) * 16 + c;
+        y[j] = half(acc.x);
+        y[j + 8] = half(acc.y);
+    }
+}
+"""
+
+const QMV_PARITY_ROWS: u64 = 144
+const QMV_PARITY_COLS: u64 = 48
+const QMV_PARITY_WORDS: u64 = 3456
+
+priv fn qmv_parity_case(dev: metal.Device, q: metal.Queue, k: Kernels, prior: metal.Pipeline,
+                        rate2: u64, book: Codebook, book_id: u32)
+    needs { metal.MetalSys } fails { metal.Error } {
+    let m = Matrix.new(QMV_PARITY_ROWS, QMV_PARITY_COLS, rate2, book)?
+    let packed = dev.new_buffer(QMV_PARITY_WORDS * 2)?
+    defer packed.close()
+    let x = dev.new_buffer(QMV_PARITY_ROWS * 2)?
+    defer x.close()
+    let y_new = dev.new_buffer(QMV_PARITY_COLS * 2)?
+    defer y_new.close()
+    let y_old = dev.new_buffer(QMV_PARITY_COLS * 2)?
+    defer y_old.close()
+
+    // Arbitrary packed words exercise each tile's circular history window,
+    // including the first symbols that wrap to the final word of the tile.
+    let packed_words: [u16; 3456] = [0; 3456]
+    let count = m.packed_bytes() / 2
+    for i in 0..count {
+        packed_words[i] = ((i * 40503 + i * i * 17 + (i / 11) * 331 + 911) % 65536).to_u16()
+    }
+    let xin: [u16; 144] = [0; 144]
+    for r in 0..QMV_PARITY_ROWS {
+        let units = (((r * 7 + 3) % 13).to_i64() - 6) * 1048576i64
+        xin[r] = rounded(units)
+    }
+    packed.write_u16(0, packed_words)?
+    x.write_u16(0, xin)?
+
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    k.qmv(enc, m, packed, x, y_new)?
+    let shape: [u32; 4] = [QMV_PARITY_ROWS.to_u32(), QMV_PARITY_COLS.to_u32(), rate2.to_u32(), book_id]
+    enc.set_pipeline(prior)?
+    enc.set_buffer(0, packed, 0)?
+    enc.set_buffer(1, x, 0)?
+    enc.set_buffer(2, y_old, 0)?
+    enc.set_u32s(3, shape)?
+    enc.dispatch(QMV_PARITY_COLS / 8, 1, 1, 128, 1, 1)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let got_new: [u16; 48] = [0; 48]
+    let got_old: [u16; 48] = [0; 48]
+    y_new.read_u16(0, mut got_new)?
+    y_old.read_u16(0, mut got_old)?
+    for c in 0..QMV_PARITY_COLS {
+        assert got_new[c] == got_old[c]
+    }
+    ()
+}
+
+test "specialized qmv matches prior kernel bit-for-bit across all rates, codebooks and wrap tiles" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let k = Kernels.new(dev)?
+        defer k.close()
+        let lib = dev.new_library(PRIOR_QMV_MSL)?
+        defer lib.close()
+        let f = lib.new_function("qmv_prior")?
+        defer f.close()
+        let prior = dev.new_pipeline(f)?
+        defer prior.close()
+        for rate in 2u64..17u64 {
+            if rate % 2 == 0 {
+                qmv_parity_case(dev, q, k, prior, rate, .Default, 0u32)?
+                qmv_parity_case(dev, q, k, prior, rate, .Mcg, 1u32)?
+            }
+            if rate % 2 == 0 || rate <= 7 {
+                qmv_parity_case(dev, q, k, prior, rate, .Mul1, 2u32)?
+            }
+        }
         ()
     }
 }

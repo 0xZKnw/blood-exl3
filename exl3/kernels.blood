@@ -71,8 +71,53 @@ inline float4 weights(device const uint* tile, uint end, uint rate, uint book) {
                   lookup(ushort(lo >> odd), book), lookup(ushort(lo), book));
 }
 
+// MCG codebook for the specialized K=4/5/6 QMV path. Exact same half
+// arithmetic as lookup(..., 1), with no runtime codebook branch.
+inline half mcg_lookup(ushort s) {
+    uint v = uint(s) * 0xcbac1fedu;
+    half2 pair = as_type<half2>((v & 0x8fff8fffu) ^ 0x3b603b60u);
+    return pair.x + pair.y;
+}
+
+struct State8 {
+    ushort4 a;
+    ushort4 b;
+};
+
+// Eight consecutive 16-bit states for K bits per symbol. The 8 symbols and
+// their preceding 16-K history bits occupy 16+7K bits (44/51/58 for K=4/5/6),
+// so two shifted input words hold all of them without 64-bit arithmetic.
+// Every slice offset below is a compile-time constant for its K.
+inline State8 decode_k4(uint lo, uint hi) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 12), ushort(lo >> 8), ushort(lo >> 4));
+    st.b = ushort4(ushort(lo), ushort((lo << 4) | (hi >> 28)),
+                   ushort((lo << 8) | (hi >> 24)), ushort((lo << 12) | (hi >> 20)));
+    return st;
+}
+
+inline State8 decode_k5(uint lo, uint hi) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 11), ushort(lo >> 6), ushort(lo >> 1));
+    st.b = ushort4(ushort((lo << 4) | (hi >> 28)), ushort((lo << 9) | (hi >> 23)),
+                   ushort((lo << 14) | (hi >> 18)), ushort(hi >> 13));
+    return st;
+}
+
+inline State8 decode_k6(uint lo, uint hi) {
+    State8 st;
+    st.a = ushort4(ushort(lo >> 16), ushort(lo >> 10), ushort(lo >> 4),
+                   ushort((lo << 2) | (hi >> 30)));
+    st.b = ushort4(ushort((lo << 8) | (hi >> 24)), ushort((lo << 14) | (hi >> 18)),
+                   ushort(hi >> 12), ushort(hi >> 6));
+    return st;
+}
+
 // One SIMD group accumulates columns c and c+8. Each lane consumes eight
 // adjacent states and reuses the same four input elements for both columns.
+// For packed integer K=4/5/6 MCG, the eight states are extracted from one
+// contiguous 2..3 uint window per lane and tile instead of two circular
+// window() calls; all other shapes keep the generic path unchanged.
 kernel void qmv(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
                 device half* y [[buffer(2)]], constant Shape& m [[buffer(3)]],
                 uint group [[threadgroup_position_in_grid]],
@@ -80,14 +125,51 @@ kernel void qmv(device const uint* packed [[buffer(0)]], device const half2* x [
     uint pair = group * 4 + simd;
     uint c = pair & 7;
     uint r = lane & 3;
-    uint end = ((c * 4 + r) * 4 + 2) * m.rate2;
+    uint rate2 = m.rate2;
+    uint end = ((c * 4 + r) * 4 + 2) * rate2;
+    bool fast = m.book == 1 && (rate2 == 8 || rate2 == 10 || rate2 == 12);
+    uint tile_words = 4 * rate2;
+    uint k = rate2 >> 1;
+    uint base = 32 * c + 8 * r;
+    uint start = (base + 1) * k + (base == 0 ? tile_words * 32 : 0) - 16;
+    uint offset = start & 31;
+    uint i0 = start >> 5;
+    uint i1 = i0 + 1;
+    if (i1 == tile_words) i1 = 0;
+    uint i2 = i1 + 1;
+    if (i2 == tile_words) i2 = 0;
+    bool third = offset + 16 + 7 * k > 64;
     float2 acc = 0;
     for (uint t = lane / 4; t < m.rows / 16; t += 8) {
         uint tile = t * (m.cols / 16) + pair / 8;
-        device const uint* w = packed + tile * (4 * m.rate2);
+        device const uint* w = packed + tile * tile_words;
         float4 a = float4(half4(x[t * 8 + r], x[t * 8 + r + 4]));
-        acc.x += dot(a, weights(w, end, m.rate2, m.book));
-        acc.y += dot(a, weights(w, end + 2 * m.rate2, m.rate2, m.book));
+        float4 w0;
+        float4 w1;
+        if (fast) {
+            uint p0 = w[i0];
+            uint p1 = w[i1];
+            uint p2 = third ? w[i2] : 0u;
+            uint lo = (p0 << offset) | (p1 >> (32 - offset));
+            uint hi = (p1 << offset) | (p2 >> (32 - offset));
+            State8 st;
+            if (rate2 == 8) {
+                st = decode_k4(lo, hi);
+            } else if (rate2 == 10) {
+                st = decode_k5(lo, hi);
+            } else {
+                st = decode_k6(lo, hi);
+            }
+            w0 = float4(mcg_lookup(st.a.x), mcg_lookup(st.a.y),
+                        mcg_lookup(st.a.z), mcg_lookup(st.a.w));
+            w1 = float4(mcg_lookup(st.b.x), mcg_lookup(st.b.y),
+                        mcg_lookup(st.b.z), mcg_lookup(st.b.w));
+        } else {
+            w0 = weights(w, end, rate2, m.book);
+            w1 = weights(w, end + 2 * rate2, rate2, m.book);
+        }
+        acc.x += dot(a, w0);
+        acc.y += dot(a, w1);
     }
     acc = simd_sum(acc);
     if (lane == 0) {
@@ -136,11 +218,12 @@ kernel void hadamard_rows(device half* data [[buffer(0)]],
 }
 
 // Batched y[b] = x[b] W for row-major batches, decoding packed weights on the
-// fly. Each threadgroup covers 8 output columns and 4 batch rows.
-kernel void qmm(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
-                device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
-                uint gid [[threadgroup_position_in_grid]],
-                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+// fly. Reuse each decoded weight across rows, preserving the dot product
+// and reduction order of qmv. Smaller tiles limit register use for short batches.
+template<uint rows_per_group>
+inline void qmm_rows(device const uint* packed, device const half2* x,
+                     device half* y, constant QmmShape& m,
+                     uint gid, uint simd, uint lane) {
     uint cgroups = m.cols / 8;
     uint bgroup = gid / cgroups;
     uint cgroup = gid - bgroup * cgroups;
@@ -148,73 +231,58 @@ kernel void qmm(device const uint* packed [[buffer(0)]], device const half2* x [
     uint c = pair & 7;
     uint r = lane & 3;
     uint end = ((c * 4 + r) * 4 + 2) * m.rate2;
-    uint b0 = bgroup * 4;
-    bool a0 = b0 < m.batch;
-    bool a1 = b0 + 1 < m.batch;
-    bool a2 = b0 + 2 < m.batch;
-    bool a3 = b0 + 3 < m.batch;
+    uint b0 = bgroup * rows_per_group;
     uint row_pairs = m.rows / 2;
-    float2 acc0 = float2(0.0);
-    float2 acc1 = float2(0.0);
-    float2 acc2 = float2(0.0);
-    float2 acc3 = float2(0.0);
+    float2 acc[rows_per_group] = {};
     for (uint t = lane / 4; t < m.rows / 16; t += 8) {
         uint tile = t * (m.cols / 16) + pair / 8;
         device const uint* w = packed + tile * (4 * m.rate2);
         float4 w0 = weights(w, end, m.rate2, m.book);
         float4 w1 = weights(w, end + 2 * m.rate2, m.rate2, m.book);
         uint idx = t * 8 + r;
-        if (a0) {
-            uint ix = b0 * row_pairs + idx;
-            float4 a = float4(half4(x[ix], x[ix + 4]));
-            acc0.x += dot(a, w0);
-            acc0.y += dot(a, w1);
-        }
-        if (a1) {
-            uint ix = (b0 + 1) * row_pairs + idx;
-            float4 a = float4(half4(x[ix], x[ix + 4]));
-            acc1.x += dot(a, w0);
-            acc1.y += dot(a, w1);
-        }
-        if (a2) {
-            uint ix = (b0 + 2) * row_pairs + idx;
-            float4 a = float4(half4(x[ix], x[ix + 4]));
-            acc2.x += dot(a, w0);
-            acc2.y += dot(a, w1);
-        }
-        if (a3) {
-            uint ix = (b0 + 3) * row_pairs + idx;
-            float4 a = float4(half4(x[ix], x[ix + 4]));
-            acc3.x += dot(a, w0);
-            acc3.y += dot(a, w1);
+        #pragma unroll
+        for (uint b = 0; b < rows_per_group; ++b) {
+            if (b0 + b < m.batch) {
+                uint ix = (b0 + b) * row_pairs + idx;
+                float4 a = float4(half4(x[ix], x[ix + 4]));
+                acc[b].x += dot(a, w0);
+                acc[b].y += dot(a, w1);
+            }
         }
     }
-    acc0 = simd_sum(acc0);
-    acc1 = simd_sum(acc1);
-    acc2 = simd_sum(acc2);
-    acc3 = simd_sum(acc3);
-    if (lane == 0) {
-        uint j = (pair / 8) * 16 + c;
-        if (a0) {
-            y[b0 * m.cols + j] = half(acc0.x);
-            y[b0 * m.cols + j + 8] = half(acc0.y);
-        }
-        if (a1) {
-            uint base = (b0 + 1) * m.cols + j;
-            y[base] = half(acc1.x);
-            y[base + 8] = half(acc1.y);
-        }
-        if (a2) {
-            uint base = (b0 + 2) * m.cols + j;
-            y[base] = half(acc2.x);
-            y[base + 8] = half(acc2.y);
-        }
-        if (a3) {
-            uint base = (b0 + 3) * m.cols + j;
-            y[base] = half(acc3.x);
-            y[base + 8] = half(acc3.y);
+    uint j = (pair / 8) * 16 + c;
+    #pragma unroll
+    for (uint b = 0; b < rows_per_group; ++b) {
+        if (b0 + b < m.batch) {
+            float2 total = simd_sum(acc[b]);
+            if (lane == 0) {
+                uint base = (b0 + b) * m.cols + j;
+                y[base] = half(total.x);
+                y[base + 8] = half(total.y);
+            }
         }
     }
+}
+
+kernel void qmm4(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                 device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                 uint gid [[threadgroup_position_in_grid]],
+                 uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qmm_rows<4>(packed, x, y, m, gid, simd, lane);
+}
+
+kernel void qmm8(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                 device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                 uint gid [[threadgroup_position_in_grid]],
+                 uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qmm_rows<8>(packed, x, y, m, gid, simd, lane);
+}
+
+kernel void qmm(device const uint* packed [[buffer(0)]], device const half2* x [[buffer(1)]],
+                device half* y [[buffer(2)]], constant QmmShape& m [[buffer(3)]],
+                uint gid [[threadgroup_position_in_grid]],
+                uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qmm_rows<16>(packed, x, y, m, gid, simd, lane);
 }
 
 // One block of 128: low four butterfly stages, F16 boundary, high three
